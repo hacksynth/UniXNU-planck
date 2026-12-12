@@ -1,0 +1,7 @@
+/build/
+/out/
+/.cache/
+/*.img
+/*.ipsw
+/local.toml
+/unixnu.local.toml
