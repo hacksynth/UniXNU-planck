@@ -1,0 +1,62 @@
+name: APFS launchd root image
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  image:
+    runs-on: macos-26
+    timeout-minutes: 20
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build the static arm64 launchd
+        run: |
+          set -euo pipefail
+          cat > launchd.S <<'ASM'
+          .text
+          .globl _start
+          _start:
+            mov x16, #55
+            mov x0, #0
+            svc #0x80
+          1:
+            b 1b
+          ASM
+          clang -arch arm64 -nostdlib -Wl,-e,_start \
+            -Wl,-platform_version -Wl,ios,17.0,17.0 -o launchd.raw launchd.S
+          python3 scripts/make-static-macho.py launchd.raw launchd
+          otool -hv launchd
+          otool -l launchd | grep -E "LC_UNIXTHREAD|LC_LOAD_DYLINKER|LC_MAIN" || true
+
+      - name: Create the APFS container with /sbin/launchd
+        run: |
+          set -euo pipefail
+          dd if=/dev/zero of=root.img bs=1048576 count=128
+          dev=$(hdiutil attach -nomount -imagekey diskimage-class=CRawDiskImage root.img | awk '{print $1}')
+          echo "device $dev"
+          sudo newfs_apfs -v root "$dev"
+          hdiutil detach "$dev"
+          hdiutil attach -imagekey diskimage-class=CRawDiskImage root.img
+          sudo mkdir -p /Volumes/root/sbin
+          sudo cp launchd /Volumes/root/sbin/launchd
+          sudo chmod 755 /Volumes/root/sbin/launchd
+          ls -l /Volumes/root/sbin/launchd
+          hdiutil detach /Volumes/root
+          shasum -a 256 root.img
+          stat -f '%z bytes' root.img
+
+      - name: Upload the image
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: planck-apfs-launchd
+          path: root.img
+          retention-days: 7
