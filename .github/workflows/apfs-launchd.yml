@@ -32,7 +32,7 @@ jobs:
             b 1b
           ASM
           clang -arch arm64 -nostdlib -Wl,-e,_start \
-            -Wl,-platform_version -Wl,ios,17.0,17.0 -o launchd.raw launchd.S
+            -Wl,-platform_version,ios,17.0,17.0 -o launchd.raw launchd.S
           python3 scripts/make-static-macho.py launchd.raw launchd
           otool -hv launchd
           otool -l launchd | grep -E "LC_UNIXTHREAD|LC_LOAD_DYLINKER|LC_MAIN" || true
