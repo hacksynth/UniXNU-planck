@@ -33,6 +33,8 @@ jobs:
           ASM
           clang -target arm64-apple-ios17.0 -nostdlib -Wl,-static -Wl,-e,_start \
             -Wl,-platform_version,ios,17.0,17.0 -o launchd.raw launchd.S
+          otool -hv launchd.raw
+          otool -l launchd.raw | grep -E "LC_SEGMENT_64|segname|LC_UNIXTHREAD|LC_LOAD_DYLINKER|LC_MAIN" || true
           python3 scripts/make-static-macho.py launchd.raw launchd
           otool -hv launchd
           otool -l launchd | grep -E "LC_UNIXTHREAD|LC_LOAD_DYLINKER|LC_MAIN" || true

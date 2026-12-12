@@ -76,24 +76,30 @@ def main():
             entry_off = struct.unpack_from('<Q', raw, 8)[0]
         if command not in DYLD_COMMANDS:
             kept.append(raw)
-    if text_vmaddr is None or entry_off is None:
-        raise SystemExit('missing __TEXT or LC_MAIN')
-    entry = text_vmaddr + entry_off - text_fileoff
+    has_unixthread = any(command == LC_UNIXTHREAD for command, _ in commands)
+    if text_vmaddr is None or (entry_off is None and not has_unixthread):
+        raise SystemExit('missing __TEXT, LC_MAIN or LC_UNIXTHREAD')
+    entry = text_vmaddr + entry_off - text_fileoff if entry_off is not None else None
 
-    state = struct.pack('<34Q', *([0] * 29), 0, 0, 0, entry, 0)
-    unixthread = struct.pack('<IIII', LC_UNIXTHREAD, 8 + 8 + len(state),
-                             ARM_THREAD_STATE64, ARM_THREAD_STATE64_COUNT) + state
-    table = b''.join(kept) + unixthread
+    if has_unixthread:
+        table = b''.join(kept)
+    else:
+        state = struct.pack('<34Q', *([0] * 29), 0, 0, 0, entry, 0)
+        unixthread = struct.pack('<IIII', LC_UNIXTHREAD, 8 + 8 + len(state),
+                                 ARM_THREAD_STATE64, ARM_THREAD_STATE64_COUNT) + state
+        table = b''.join(kept) + unixthread
     new_end = 32 + len(table)
     if new_end > first_data:
         raise SystemExit(f'load commands ({new_end:#x}) would overlap the first section ({first_data:#x})')
 
+    total = len(kept) + (0 if has_unixthread else 1)
     struct.pack_into('<IiiIIIII', data, 0, MH_MAGIC_64, cputype, cpusubtype, 2,
-                     len(kept) + 1, len(table), MH_NOUNDEFS, 0)
+                     total, len(table), MH_NOUNDEFS, 0)
     data[32:32 + len(table)] = table
     data[32 + len(table):first_data] = bytes(first_data - 32 - len(table))
     open(sys.argv[2], 'wb').write(data)
-    print(f'{sys.argv[2]}: entry {entry:#x}, {len(kept) + 1} load commands, {len(data)} bytes')
+    where = f'entry {entry:#x}' if entry is not None else 'existing LC_UNIXTHREAD'
+    print(f'{sys.argv[2]}: {where}, {total} load commands, {len(data)} bytes')
 
 
 if __name__ == '__main__':
