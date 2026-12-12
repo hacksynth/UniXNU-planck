@@ -1,0 +1,35 @@
+name: APFS root image
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  image:
+    runs-on: macos-26
+    timeout-minutes: 20
+
+    steps:
+      - name: Create the APFS container
+        run: |
+          set -euo pipefail
+          dd if=/dev/zero of=root.img bs=1048576 count=128
+          dev=$(hdiutil attach -nomount -imagekey diskimage-class=CRawDiskImage root.img | awk '{print $1}')
+          echo "device $dev"
+          sudo newfs_apfs -v root "$dev"
+          hdiutil detach "$dev"
+          shasum -a 256 root.img
+          stat -f '%z bytes' root.img
+
+      - name: Upload the image
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: planck-apfs-root
+          path: root.img
+          retention-days: 7
