@@ -2,6 +2,12 @@ name: APFS launchd root image
 
 on:
   workflow_dispatch:
+    inputs:
+      mode:
+        description: pid 1 action
+        type: choice
+        options: [reboot, exit]
+        default: reboot
 
 permissions:
   contents: read
@@ -21,11 +27,16 @@ jobs:
       - name: Build the static arm64 launchd
         run: |
           set -euo pipefail
-          cat > launchd.S <<'ASM'
+          if [ "${{ inputs.mode }}" = "exit" ]; then
+            syscall=1
+          else
+            syscall=55
+          fi
+          cat > launchd.S <<ASM
           .text
           .globl _start
           _start:
-            mov x16, #55
+            mov x16, #${syscall}
             mov x0, #0
             svc #0x80
           1:
