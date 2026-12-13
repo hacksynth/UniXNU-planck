@@ -50,6 +50,22 @@ jobs:
           otool -hv launchd
           otool -l launchd | grep -E "LC_UNIXTHREAD|LC_LOAD_DYLINKER|LC_MAIN" || true
 
+      - name: Ad-hoc sign the launchd
+        run: |
+          set -euo pipefail
+          # XNU's AMFI exec hook kills a completely unsigned image
+          # ("Attempt to execute completely unsigned code (must be at least
+          # ad-hoc signed)") and the exec then fails with
+          # OS_REASON_EXEC / EXEC_EXIT_REASON_SECURITY_POLICY. An ad-hoc
+          # signature is the minimum the kernel accepts; amfi_get_out_of_my_way
+          # and amfi_allow_any_signature on the boot args accept it without a
+          # trust cache entry.
+          codesign --sign - --force --timestamp=none launchd
+          codesign --verify --verbose=2 launchd
+          codesign --display --verbose=4 launchd
+          otool -l launchd | grep -A 3 LC_CODE_SIGNATURE
+          ls -l launchd
+
       - name: Create the APFS container with /sbin/launchd
         run: |
           set -euo pipefail
