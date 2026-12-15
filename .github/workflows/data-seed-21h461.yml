@@ -1,0 +1,244 @@
+name: Generate 21H461 Data seed
+
+on:
+  workflow_dispatch:
+    inputs:
+      gib:
+        description: "APFS Data volume size in GiB (e.g. 4)"
+        required: false
+        default: "4"
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  data-seed:
+    runs-on: macos-26
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout UniXNU-planck
+        uses: actions/checkout@v4
+
+      - name: Stream-fetch 21H461 OS DMG from Apple CDN
+        run: |
+          python3 - <<'PY'
+          import concurrent.futures, hashlib, io, plistlib, struct, urllib.request, zipfile
+          from pathlib import Path
+
+          URL = "https://updates.cdn-apple.com/2025SpringFCS/fullrestores/122-77166/DCA6CFE8-90E9-4B92-880D-3DE171798E40/iPad_Pro_HFR_17.7.11_21H461_Restore.ipsw"
+          MEMBER = "044-76040-038.dmg"
+          EXPECTED_SHA256 = "3f99b859c9728379110b66657c7b15285bcb1925ad8b5726542e2cdcf8b1028d"
+          CHUNK = 8 << 20
+
+          def fetch_range(start, end):
+              for attempt in range(5):
+                  try:
+                      req = urllib.request.Request(URL, headers={"Range": f"bytes={start}-{end}", "Accept-Encoding": "identity"})
+                      with urllib.request.urlopen(req, timeout=120) as resp:
+                          data = resp.read()
+                      if len(data) == end - start + 1:
+                          return data
+                  except Exception as e:
+                      if attempt == 4:
+                          raise
+
+          req = urllib.request.Request(URL, method="HEAD", headers={"Accept-Encoding": "identity"})
+          with urllib.request.urlopen(req, timeout=60) as resp:
+              total_size = int(resp.headers["Content-Length"])
+          print(f"IPSW size: {total_size}")
+
+          class RemoteZip(io.RawIOBase):
+              def __init__(self, size):
+                  self.size = size
+                  self.pos = 0
+              def readable(self): return True
+              def seekable(self): return True
+              def seek(self, offset, whence=io.SEEK_SET):
+                  if whence == io.SEEK_SET: self.pos = offset
+                  elif whence == io.SEEK_CUR: self.pos += offset
+                  elif whence == io.SEEK_END: self.pos = self.size + offset
+                  return self.pos
+              def read(self, n=-1):
+                  if self.pos >= self.size: return b""
+                  if n < 0: n = self.size - self.pos
+                  end = min(self.size - 1, self.pos + n - 1)
+                  data = fetch_range(self.pos, end)
+                  self.pos += len(data)
+                  return data
+
+          with zipfile.ZipFile(RemoteZip(total_size)) as zf:
+              info = zf.getinfo(MEMBER)
+              assert info.compress_type == zipfile.ZIP_STORED, f"unexpected compress_type {info.compress_type}"
+              # Parse local file header to get exact data offset
+              lhdr = fetch_range(info.header_offset, info.header_offset + 29)
+              _, _, _, _, _, _, _, _, _, fn_len, ex_len = struct.unpack("<IHHHHHIIIHH", lhdr)
+              data_start = info.header_offset + 30 + fn_len + ex_len
+              data_len = info.file_size
+          print(f"{MEMBER}: offset={data_start} size={data_len}")
+
+          out = Path("os.dmg")
+          ranges = [(off, min(data_len, off + CHUNK) - 1) for off in range(0, data_len, CHUNK)]
+          h = hashlib.sha256()
+          with out.open("wb") as f, concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
+              futs = [pool.submit(fetch_range, data_start + s, data_start + e) for s, e in ranges]
+              for i, fut in enumerate(futs):
+                  buf = fut.result()
+                  f.write(buf)
+                  h.update(buf)
+                  if (i + 1) % 32 == 0 or i + 1 == len(futs):
+                      print(f"  fetched {i + 1}/{len(futs)} chunks")
+          got = h.hexdigest()
+          print(f"os.dmg sha256: {got}")
+          assert got == EXPECTED_SHA256, f"sha256 mismatch: {got} != {EXPECTED_SHA256}"
+          PY
+
+      - name: Build APFS Data seed with --skip-setup
+        env:
+          DATA_GIB: ${{ inputs.gib || '4' }}
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, plistlib, shutil, stat, struct, subprocess, uuid
+          from pathlib import Path
+
+          gib = int(os.environ.get("DATA_GIB", "4"))
+          assert 2 <= gib <= 32, f"unexpected DATA_GIB={gib}"
+          os_mount = Path("/tmp/os-mount")
+          data_mount = Path("/tmp/data-mount")
+          os_mount.mkdir(parents=True, exist_ok=True)
+          data_mount.mkdir(parents=True, exist_ok=True)
+
+          def merge(mount, home, name, values):
+              path = mount / home / "Library/Preferences" / (name + ".plist")
+              path.parent.mkdir(parents=True, exist_ok=True)
+              content = plistlib.loads(path.read_bytes()) if path.is_file() else {}
+              content.update(values)
+              path.write_bytes(plistlib.dumps(content, fmt=plistlib.FMT_BINARY))
+              path.chmod(0o644)
+
+          os_attached = plistlib.loads(subprocess.check_output([
+              "hdiutil", "attach", "-readonly", "-nobrowse", "-noverify",
+              "-mountpoint", str(os_mount), "-plist", "os.dmg"
+          ]))
+          os_dev = os_attached["system-entities"][0]["dev-entry"]
+          print(f"Mounted OS from {os_dev} at {os_mount}")
+
+          raw_cdr = Path("data-seed.cdr")
+          data_img = Path("data-seed.img")
+          try:
+              source = os_mount / "private/var"
+              assert (os_mount / "sbin/launchd").is_file() and source.is_dir(), "not an IPSW OS volume"
+
+              subprocess.run([
+                  "hdiutil", "create", "-size", f"{gib}g", "-layout", "NONE",
+                  "-fs", "APFS", "-volname", "Data", "-type", "UDTO", str(raw_cdr)
+              ], check=True)
+
+              d_attached = plistlib.loads(subprocess.check_output([
+                  "hdiutil", "attach", "-nobrowse", "-owners", "off",
+                  "-mountpoint", str(data_mount), "-plist", str(raw_cdr)
+              ]))
+              data_dev = d_attached["system-entities"][0]["dev-entry"]
+              print(f"Mounted Data seed from {data_dev} at {data_mount}")
+
+              try:
+                  for current, dirs, files in os.walk(source, followlinks=False):
+                      dirs[:] = [name for name in dirs if name != "staged_system_apps"]
+                      dest = data_mount / Path(current).relative_to(source)
+                      dest.mkdir(exist_ok=True)
+                      dest.chmod(stat.S_IMODE(Path(current).stat().st_mode))
+                      for name in list(dirs) + files:
+                          src, dst = Path(current) / name, dest / name
+                          if src.is_symlink():
+                              dst.symlink_to(os.readlink(src))
+                              if name in dirs:
+                                  dirs.remove(name)
+                          elif src.is_file():
+                              shutil.copy2(src, dst)
+
+                  for name in ("keybags", "mobile/tmp", "tmp", "run", "containers/Bundle",
+                               "containers/Data/System", "containers/Shared/SystemGroup", "containers/Temp"):
+                      (data_mount / name).mkdir(parents=True, exist_ok=True)
+                  (data_mount / "tmp").chmod(0o1777)
+
+                  # --skip-setup (matching UniXNU scripts/make-data-seed.py)
+                  build = "21H461"
+                  merge(data_mount, "mobile", "com.apple.purplebuddy", dict(
+                      SetupDone=True, SetupFinishedAllSteps=True, SetupVersion=11, daemonizeNeedsToRun=False))
+                  merge(data_mount, "mobile", "com.apple.purplebuddy.notbackedup", {name: False for name in (
+                      "ShouldRunDiagnosticsMiniBuddy", "ShouldRunHSA2MiniBuddy", "ShouldRunKeychainSyncMiniBuddy",
+                      "ShouldRunMesaMiniBuddy", "ShouldRunPaymentMiniBuddy", "ShouldRunStandardMiniBuddy", "SilentICDPUpgrade")})
+                  merge(data_mount, "mobile", "com.apple.managedconfiguration.notbackedup",
+                        dict(LockdownActivationIndicatesCloudConfigurationAvailable=False))
+                  merge(data_mount, "mobile", "com.apple.springboard", dict(
+                      BKNoWatchdogs=True,
+                      FBLaunchWatchdogExceptions={"com.apple.purplebuddy": 100.0},
+                      MCForceShowCloudConfigurationUI=False))
+                  merge(data_mount, "mobile", "com.apple.migration", dict(
+                      LastSystemVersion=build,
+                      DMUserDataDisposition=dict(SyntheticDidUpgrade=False, buildVersion=build)))
+                  for home in ("root", "mobile"):
+                      for name in ("backboardd", ".GlobalPreferences"):
+                          merge(data_mount, home, name, dict(
+                              CAEnableDeepFramebuffer=False,
+                              CAEnableFramebufferCompression=False,
+                              CAEnableIOSurfaceCompression=False))
+              finally:
+                  subprocess.run(["hdiutil", "detach", data_dev], check=True)
+          finally:
+              subprocess.run(["hdiutil", "detach", os_dev], check=True)
+
+          raw_cdr.rename(data_img)
+          size = data_img.stat().st_size
+
+          # Scan APFS superblocks for container & volume UUID + compute raw SHA256
+          h = hashlib.sha256()
+          container_uuid = None
+          vol_uuid = None
+          best_xid = -1
+          with data_img.open("rb") as f:
+              off = 0
+              while True:
+                  chunk = f.read(4 << 20)
+                  if not chunk:
+                      break
+                  h.update(chunk)
+                  for blk in range(0, len(chunk), 4096):
+                      magic = chunk[blk + 32:blk + 36]
+                      if magic == b"NXSB" and container_uuid is None:
+                          container_uuid = str(uuid.UUID(bytes=chunk[blk + 72:blk + 88])).upper()
+                      elif magic == b"APSB":
+                          xid = struct.unpack_from("<Q", chunk, blk + 16)[0]
+                          if xid > best_xid:
+                              best_xid = xid
+                              vol_uuid = str(uuid.UUID(bytes=chunk[blk + 240:blk + 256])).upper()
+                  off += len(chunk)
+
+          meta = {
+              "build": "21H461",
+              "gib": gib,
+              "size_bytes": size,
+              "container_uuid": container_uuid,
+              "volume_uuid": vol_uuid,
+              "sha256": h.hexdigest(),
+              "skip_setup": True,
+          }
+          Path("data-seed.json").write_text(json.dumps(meta, indent=2) + "\n")
+          print(json.dumps(meta, indent=2))
+          assert vol_uuid, "Failed to find APSB volume UUID!"
+          PY
+          gzip -1 -c data-seed.img > data-seed.img.gz
+          ls -lh data-seed.img.gz data-seed.json
+
+      - name: Upload Data seed artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: planck-data-seed-21h461
+          path: |
+            data-seed.img.gz
+            data-seed.json
+          retention-days: 14
