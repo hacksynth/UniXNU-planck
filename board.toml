@@ -27,8 +27,11 @@ archives = [
   "build-corecrypto-14.py --namespace",
   "build-arm-driver.py ArmDTPlatform",
   "build-arm-driver.py ArmCpu",
+  "build-arm-driver.py SoftwareAES",
+  "build-software-aes-bindings.py",
   "build-libpthread-kernel.py",
   "build-planck-shim.py",
+  "build-planck-display.py",
 ]
 
 # The prelink pins are the fajita values for the unchanged 21H461 kernelcache.

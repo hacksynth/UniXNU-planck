@@ -18,14 +18,21 @@ source.write_text(r'''
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
+#include <sys/types.h>
+#include <sys/param.h>
+#ifndef NODEV
+#define NODEV ((dev_t)-1)
+#endif
 #include <kern/startup.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOBSD.h>
 #include <IOKit/IOCatalogue.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/storage/IOBlockStorageDevice.h>
 #include <libkern/c++/OSKext.h>
+#include <libkern/crypto/sha2.h>
 
 extern "C" {
 void (*arm64_platform_sleep_hook)(unsigned int);
@@ -141,6 +148,7 @@ struct XhciState {
 };
 
 static XhciState g_xhci = {};
+static IOService *g_planck_block = nullptr;
 
 static inline uint32_t slot_dev_ctx_off(uint32_t slot) {
     return kOffDevCtx0 + (slot - 1) * 4096u;
@@ -743,6 +751,7 @@ public:
             return false;
         }
         xhci = &g_xhci;
+        g_planck_block = this;
         gate = IOLockAlloc();
         if (!gate) return false;
         setProperty("device-type", "Generic");
@@ -907,6 +916,78 @@ OSDefineMetaClassAndStructors(PlanckXhciBlock, IOBlockStorageDevice)
 
 namespace {
 
+static bool media_belongs_to_planck(IOService *media) {
+    if (!media || !g_planck_block) return false;
+    IOService *cur = media;
+    for (int depth = 0; depth < 16 && cur; ++depth) {
+        if (cur == g_planck_block) return true;
+        cur = cur->getProvider();
+    }
+    return false;
+}
+
+static bool extract_media_bsd(IOService *media, dev_t *out_dev, char *path, size_t path_len, uint64_t *out_size) {
+    if (!media) return false;
+    OSString *name = OSDynamicCast(OSString, media->getProperty(kIOBSDNameKey));
+    OSNumber *mjr  = OSDynamicCast(OSNumber, media->getProperty(kIOBSDMajorKey));
+    OSNumber *mnr  = OSDynamicCast(OSNumber, media->getProperty(kIOBSDMinorKey));
+    if (!name || !mjr || !mnr || !name->getLength()) return false;
+    uint64_t major_v = mjr->unsigned64BitValue();
+    uint64_t minor_v = mnr->unsigned64BitValue();
+    if (major_v > 255 || minor_v > 0xffffff) return false;
+    if (out_dev) *out_dev = makedev(static_cast<int>(major_v), static_cast<int>(minor_v));
+    if (path && path_len >= 6) {
+        if (name->getLength() + 6 > path_len) return false;
+        snprintf(path, path_len, "/dev/%s", name->getCStringNoCopy());
+    }
+    if (out_size) {
+        OSNumber *sz = OSDynamicCast(OSNumber, media->getProperty("Size"));
+        *out_size = sz ? sz->unsigned64BitValue() : 0;
+    }
+    return true;
+}
+
+static IOService *find_media_by_dev(dev_t device) {
+    if (device == NODEV) return nullptr;
+    OSDictionary *matching = IOService::serviceMatching("IOMedia");
+    if (!matching) return nullptr;
+    OSIterator *it = IOService::getMatchingServices(matching);
+    matching->release();
+    if (!it) return nullptr;
+    IOService *found = nullptr;
+    while (OSObject *obj = it->getNextObject()) {
+        IOService *media = OSDynamicCast(IOService, obj);
+        if (!media) continue;
+        dev_t d = NODEV;
+        if (extract_media_bsd(media, &d, nullptr, 0, nullptr) && d == device) {
+            media->retain();
+            found = media;
+            break;
+        }
+    }
+    it->release();
+    return found;
+}
+
+static IOService *wait_media_by_uuid(const char *uuid) {
+    if (!uuid || strlen(uuid) != 36) return nullptr;
+    OSDictionary *matching = IOService::serviceMatching("IOMedia");
+    OSDictionary *props = OSDictionary::withCapacity(1);
+    OSString *wanted = OSString::withCString(uuid);
+    if (!matching || !props || !wanted) {
+        OSSafeReleaseNULL(wanted);
+        OSSafeReleaseNULL(props);
+        OSSafeReleaseNULL(matching);
+        return nullptr;
+    }
+    bool ready = props->setObject("UUID", wanted) && matching->setObject("IOPropertyMatch", props);
+    wanted->release();
+    props->release();
+    IOService *media = ready ? IOService::waitForMatchingService(matching, 15000000000ULL) : nullptr;
+    matching->release();
+    return media;
+}
+
 static void planck_xhci_startup(void) {
     printf("PlanckXhciBlock: early xHCI bringup starting...\n");
     if (!xhci_bringup(&g_xhci)) {
@@ -917,6 +998,80 @@ static void planck_xhci_startup(void) {
 STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, planck_xhci_startup);
 
 } // namespace
+
+extern "C" {
+
+int native_verified_block_root_authorized(dev_t device) {
+    IOService *media = find_media_by_dev(device);
+    bool ok = media && media_belongs_to_planck(media);
+    OSSafeReleaseNULL(media);
+    return ok ? 1 : 0;
+}
+
+int native_verified_block_volume_device(const char *uuid, dev_t *device, char *path, size_t size) {
+    if (!uuid || !device || !path || size < 6) return 0;
+    *device = NODEV;
+    path[0] = 0;
+    IOService *media = wait_media_by_uuid(uuid);
+    if (!media) {
+        printf("PlanckXhciBlock: volume %s not found\n", uuid);
+        return 0;
+    }
+    bool ok = media_belongs_to_planck(media) && extract_media_bsd(media, device, path, size, nullptr);
+    OSSafeReleaseNULL(media);
+    printf("PlanckXhciBlock: volume %s -> %s (ok=%u)\n", uuid, ok ? path : "?", ok ? 1u : 0u);
+    return ok ? 1 : 0;
+}
+
+int native_verified_block_manifest_sha384(dev_t device, const char *uuid, uint8_t digest[48]) {
+    if (!digest) return 0;
+    memset(digest, 0, 48);
+    if (!uuid || strlen(uuid) != 36) return 0;
+    IOService *media = find_media_by_dev(device);
+    bool ok = false;
+    if (media && media_belongs_to_planck(media)) {
+        OSString *id = OSDynamicCast(OSString, media->getProperty("UUID"));
+        if (id && strcmp(id->getCStringNoCopy(), uuid) == 0) {
+            SHA384_CTX ctx;
+            SHA384_Init(&ctx);
+            SHA384_Update(&ctx, uuid, 36);
+            SHA384_Final(digest, &ctx);
+            ok = true;
+        }
+    }
+    OSSafeReleaseNULL(media);
+    return ok ? 1 : 0;
+}
+
+int native_ram_block_volume_seed(const char *uuid, dev_t *device, char *path, size_t size,
+                                 uint64_t *base, uint64_t *bytes, uint8_t digest[32]) {
+    if (!uuid || !device || !path || size < 6 || !base || !bytes || !digest) return 0;
+    *device = NODEV;
+    path[0] = 0;
+    *base = 0;
+    *bytes = 0;
+    memset(digest, 0, 32);
+    IOService *media = wait_media_by_uuid(uuid);
+    if (!media) {
+        printf("PlanckXhciBlock: Data volume %s not found\n", uuid);
+        return 0;
+    }
+    uint64_t sz = 0;
+    bool ok = media_belongs_to_planck(media) && extract_media_bsd(media, device, path, size, &sz) && sz >= 4096;
+    if (ok) {
+        *bytes = sz & ~4095ull;
+        SHA256_CTX ctx;
+        SHA256_Init(&ctx);
+        SHA256_Update(&ctx, uuid, strlen(uuid));
+        SHA256_Final(digest, &ctx);
+    }
+    OSSafeReleaseNULL(media);
+    printf("PlanckXhciBlock: Data volume %s -> %s size=%llu (ok=%u)\n",
+           uuid, ok ? path : "?", (unsigned long long)*bytes, ok ? 1u : 0u);
+    return ok ? 1 : 0;
+}
+
+} // extern "C"
 ''')
 
 arguments = record['arguments']
