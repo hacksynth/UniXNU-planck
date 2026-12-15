@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the null platform-sleep hook used by this board's ArmCpu link."""
+"""Build the planck board shim (sleep hook + PlanckXhciBlock IOBlockStorageDevice)."""
 from pathlib import Path
 import json
 import subprocess
@@ -7,20 +7,981 @@ import subprocess
 ROOT = Path(__file__).resolve().parents[1]
 recipe = ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json'
 record = json.loads(recipe.read_text().strip().rstrip(','))
-target = next(value for value in record['arguments'] if value.startswith('--target='))
 
 output = ROOT / 'build/planck-shim'
 output.mkdir(parents=True, exist_ok=True)
-source = output / 'PlanckShim.c'
+source = output / 'PlanckShim.cpp'
 object_file = output / 'PlanckShim.o'
 archive = output / 'libPlanckShim.a'
-source.write_text('void (*arm64_platform_sleep_hook)(unsigned int);\n')
 
+source.write_text(r'''
+#include <stdint.h>
+#include <stddef.h>
+#include <string.h>
+#include <kern/startup.h>
+#include <kern/clock.h>
+#include <kern/thread.h>
+#include <IOKit/IOLib.h>
+#include <IOKit/IOCatalogue.h>
+#include <IOKit/IOPlatformExpert.h>
+#include <IOKit/storage/IOBlockStorageDevice.h>
+#include <libkern/c++/OSKext.h>
+
+extern "C" {
+void (*arm64_platform_sleep_hook)(unsigned int);
+uintptr_t ml_io_map(uintptr_t phys_addr, size_t size);
+uint64_t kvtophys(uintptr_t addr);
+int printf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+void delay(int usec);
+}
+
+namespace {
+
+static inline uint32_t mmio32(uintptr_t base, uint32_t off) {
+    uint32_t v = *reinterpret_cast<volatile uint32_t *>(base + off);
+    __asm__ volatile("dmb ld" ::: "memory");
+    return v;
+}
+
+static inline void mmio32_w(uintptr_t base, uint32_t off, uint32_t v) {
+    __asm__ volatile("dmb st" ::: "memory");
+    *reinterpret_cast<volatile uint32_t *>(base + off) = v;
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+static inline void mmio64_w(uintptr_t base, uint32_t off, uint64_t v) {
+    mmio32_w(base, off, static_cast<uint32_t>(v));
+    mmio32_w(base, off + 4, static_cast<uint32_t>(v >> 32));
+}
+
+static inline void dcache_civac(const void *ptr, size_t len) {
+    uintptr_t p = reinterpret_cast<uintptr_t>(ptr) & ~63ul;
+    uintptr_t end = reinterpret_cast<uintptr_t>(ptr) + len;
+    __asm__ volatile("dsb ish" ::: "memory");
+    for (; p < end; p += 64) {
+        __asm__ volatile("dc civac, %0" :: "r"(p) : "memory");
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+struct Trb {
+    uint64_t param;
+    uint32_t status;
+    uint32_t ctrl;
+};
+static_assert(sizeof(Trb) == 16, "TRB must be 16 bytes");
+
+struct ErstEntry {
+    uint64_t base;
+    uint32_t size;
+    uint32_t rsvd;
+};
+
+struct Ring {
+    Trb *trbs;
+    uint64_t phys;
+    uint32_t size;
+    uint32_t enq;
+    uint32_t cycle;
+};
+
+static constexpr uint32_t kMaxSlots = 16;
+static constexpr size_t kArenaSize = 512 * 1024;
+static constexpr uint32_t kDataBufBytes = 65536;
+static uint8_t g_xhci_arena[kArenaSize] __attribute__((aligned(4096)));
+
+static constexpr uint32_t kOffDcbaa    = 0x00000;
+static constexpr uint32_t kOffSpArr    = 0x01000;
+static constexpr uint32_t kOffCmdRing  = 0x02000;
+static constexpr uint32_t kOffEvtRing  = 0x03000;
+static constexpr uint32_t kOffErst     = 0x04000;
+static constexpr uint32_t kOffInCtx    = 0x05000;
+static constexpr uint32_t kOffOutRing  = 0x06000;
+static constexpr uint32_t kOffInRing   = 0x07000;
+static constexpr uint32_t kOffHubRing  = 0x08000;
+static constexpr uint32_t kOffCtrlBuf  = 0x09000;
+static constexpr uint32_t kOffDataBuf  = 0x10000;
+static constexpr uint32_t kOffDevCtx0  = 0x20000;
+static constexpr uint32_t kOffEp0Ring0 = 0x30000;
+static constexpr uint32_t kOffSpPages  = 0x40000;
+
+struct XhciState {
+    uintptr_t base;
+    uintptr_t op;
+    uintptr_t rt;
+    uintptr_t db;
+    uint32_t ctx_size;
+    uint32_t max_ports;
+    uint32_t max_slots;
+    uint32_t max_scratch;
+
+    uint8_t *arena_v;
+    uint64_t arena_p;
+
+    Ring cmd;
+    Trb *evt_v;
+    uint64_t evt_p;
+    uint32_t evt_size;
+    uint32_t evt_deq;
+    uint32_t evt_cycle;
+
+    Ring ep0[kMaxSlots + 1];
+    Ring bulk_out;
+    Ring bulk_in;
+    uint32_t dci_out;
+    uint32_t dci_in;
+    uint32_t bot_slot;
+    uint32_t bot_tag;
+
+    uint64_t total_blocks;
+    uint32_t block_size;
+    char vendor[16];
+    char product[24];
+    bool ready;
+};
+
+static XhciState g_xhci = {};
+
+static inline uint32_t slot_dev_ctx_off(uint32_t slot) {
+    return kOffDevCtx0 + (slot - 1) * 4096u;
+}
+static inline uint32_t slot_ep0_ring_off(uint32_t slot) {
+    return kOffEp0Ring0 + (slot - 1) * 4096u;
+}
+
+static void ring_init(Ring *r, uint8_t *arena_v, uint64_t arena_p, uint32_t off, uint32_t size) {
+    r->trbs = reinterpret_cast<Trb *>(arena_v + off);
+    r->phys = arena_p + off;
+    r->size = size;
+    r->enq = 0;
+    r->cycle = 1;
+    memset(r->trbs, 0, size * sizeof(Trb));
+}
+
+static void ring_push(Ring *r, uint64_t param, uint32_t status, uint32_t ctrl) {
+    if (r->enq == r->size - 1) {
+        Trb *link = &r->trbs[r->enq];
+        link->param = r->phys;
+        link->status = 0;
+        link->ctrl = (6u << 10) | (1u << 1) | r->cycle;
+        dcache_civac(link, sizeof(Trb));
+        r->enq = 0;
+        r->cycle ^= 1u;
+    }
+    Trb *t = &r->trbs[r->enq];
+    t->param = param;
+    t->status = status;
+    t->ctrl = (ctrl & ~1u) | r->cycle;
+    dcache_civac(t, sizeof(Trb));
+    r->enq++;
+}
+
+static inline void spin_us(uint32_t usec) {
+    uint64_t deadline = 0;
+    clock_interval_to_deadline(usec, kMicrosecondScale, &deadline);
+    while (mach_absolute_time() < deadline) {
+        __asm__ volatile("yield" ::: "memory");
+    }
+}
+
+static bool poll_event(XhciState *x, uint32_t want_type, Trb *out, uint32_t timeout_ms) {
+    uint64_t deadline = 0;
+    clock_interval_to_deadline(timeout_ms, kMillisecondScale, &deadline);
+    for (;;) {
+        Trb *e = &x->evt_v[x->evt_deq];
+        dcache_civac(e, sizeof(Trb));
+        uint32_t ctrl = e->ctrl;
+        if ((ctrl & 1u) == x->evt_cycle) {
+            Trb copy = *e;
+            x->evt_deq++;
+            if (x->evt_deq >= x->evt_size) {
+                x->evt_deq = 0;
+                x->evt_cycle ^= 1u;
+            }
+            uint64_t erdp = x->evt_p + static_cast<uint64_t>(x->evt_deq) * sizeof(Trb);
+            mmio64_w(x->rt + 0x20, 0x18, erdp | (1ull << 3));
+            uint32_t type = (copy.ctrl >> 10) & 0x3fu;
+            if (type == want_type) {
+                if (out) *out = copy;
+                return true;
+            }
+            continue;
+        }
+        if (mach_absolute_time() >= deadline) {
+            printf("PlanckXhciBlock: poll_event timeout want=%u sts=0x%08x p1=0x%08x deq=%u cyc=%u ectrl=0x%08x\n",
+                   want_type, mmio32(x->op, 0x04), mmio32(x->op, 0x400),
+                   x->evt_deq, x->evt_cycle, ctrl);
+            return false;
+        }
+        __asm__ volatile("yield" ::: "memory");
+    }
+}
+
+static bool xhci_cmd(XhciState *x, uint64_t param, uint32_t ctrl, Trb *out) {
+    ring_push(&x->cmd, param, 0, ctrl);
+    mmio32_w(x->db, 0, 0);
+    if (!poll_event(x, 33, out, 1000)) {
+        printf("PlanckXhciBlock: cmd timeout (ctrl=0x%08x sts=0x%08x)\n",
+               ctrl, mmio32(x->op, 0x04));
+        return false;
+    }
+    uint32_t cc = (out->status >> 24) & 0xffu;
+    if (cc != 1) {
+        printf("PlanckXhciBlock: cmd failed cc=%u ctrl=0x%08x\n", cc, ctrl);
+        return false;
+    }
+    return true;
+}
+
+static bool xhci_ctrl_xfer(XhciState *x, uint32_t slot, uint8_t bmReq, uint8_t bReq,
+                           uint16_t wVal, uint16_t wIdx, uint16_t wLen, void *buf) {
+    Ring *ep0 = &x->ep0[slot];
+    uint64_t setup = static_cast<uint64_t>(bmReq)
+                   | (static_cast<uint64_t>(bReq) << 8)
+                   | (static_cast<uint64_t>(wVal) << 16)
+                   | (static_cast<uint64_t>(wIdx) << 32)
+                   | (static_cast<uint64_t>(wLen) << 48);
+    bool dir_in = (bmReq & 0x80u) != 0;
+    uint32_t trt = (wLen == 0) ? 0u : (dir_in ? 3u : 2u);
+    ring_push(ep0, setup, 8u, (2u << 10) | (1u << 6) | (trt << 16));
+
+    if (wLen > 0) {
+        uint8_t *cbuf = x->arena_v + kOffCtrlBuf;
+        uint64_t cphys = x->arena_p + kOffCtrlBuf;
+        if (!dir_in && buf) memcpy(cbuf, buf, wLen);
+        else memset(cbuf, 0, wLen);
+        dcache_civac(cbuf, wLen);
+        ring_push(ep0, cphys, wLen, (3u << 10) | (dir_in ? (1u << 16) : 0u));
+    }
+
+    uint32_t status_dir = (wLen > 0 && dir_in) ? 0u : (1u << 16);
+    ring_push(ep0, 0, 0, (4u << 10) | (1u << 5) | status_dir);
+    mmio32_w(x->db, slot * 4, 1);
+
+    Trb ev = {};
+    if (!poll_event(x, 32, &ev, 1000)) return false;
+    uint32_t cc = (ev.status >> 24) & 0xffu;
+    if (cc != 1 && cc != 13) return false;
+    if (wLen > 0 && dir_in && buf) {
+        uint8_t *cbuf = x->arena_v + kOffCtrlBuf;
+        dcache_civac(cbuf, wLen);
+        memcpy(buf, cbuf, wLen);
+    }
+    return true;
+}
+
+static bool xhci_bulk(XhciState *x, bool dir_in, uint64_t phys, uint8_t *virt, uint32_t len) {
+    Ring *r = dir_in ? &x->bulk_in : &x->bulk_out;
+    uint32_t dci = dir_in ? x->dci_in : x->dci_out;
+    dcache_civac(virt, len);
+    ring_push(r, phys, len, (1u << 10) | (1u << 5));
+    mmio32_w(x->db, x->bot_slot * 4, dci);
+    Trb ev = {};
+    if (!poll_event(x, 32, &ev, 5000)) {
+        printf("PlanckXhciBlock: bulk %s timeout len=%u\n", dir_in ? "IN" : "OUT", len);
+        return false;
+    }
+    uint32_t cc = (ev.status >> 24) & 0xffu;
+    if (cc != 1 && cc != 13) {
+        printf("PlanckXhciBlock: bulk %s failed cc=%u rem=%u\n",
+               dir_in ? "IN" : "OUT", cc, ev.status & 0xffffffu);
+        return false;
+    }
+    if (dir_in) dcache_civac(virt, len);
+    return true;
+}
+
+static int bot_scsi_direct(XhciState *x, const uint8_t *cdb, uint8_t cdb_len,
+                           uint32_t data_len, bool dir_in) {
+    uint8_t *cbw = x->arena_v + kOffCtrlBuf;
+    uint64_t cbw_p = x->arena_p + kOffCtrlBuf;
+    memset(cbw, 0, 64);
+    uint32_t tag = ++x->bot_tag;
+    cbw[0] = 'U'; cbw[1] = 'S'; cbw[2] = 'B'; cbw[3] = 'C';
+    memcpy(cbw + 4, &tag, 4);
+    memcpy(cbw + 8, &data_len, 4);
+    cbw[12] = dir_in ? 0x80u : 0x00u;
+    cbw[13] = 0;
+    cbw[14] = cdb_len;
+    memcpy(cbw + 15, cdb, cdb_len);
+
+    if (!xhci_bulk(x, false, cbw_p, cbw, 31)) return -1;
+
+    if (data_len > 0) {
+        uint8_t *dbuf = x->arena_v + kOffDataBuf;
+        uint64_t dphys = x->arena_p + kOffDataBuf;
+        if (!xhci_bulk(x, dir_in, dphys, dbuf, data_len)) return -2;
+    }
+
+    uint8_t *csw = x->arena_v + kOffCtrlBuf + 64;
+    uint64_t csw_p = x->arena_p + kOffCtrlBuf + 64;
+    memset(csw, 0, 32);
+    if (!xhci_bulk(x, true, csw_p, csw, 13)) return -3;
+    if (csw[0] != 'U' || csw[1] != 'S' || csw[2] != 'B' || csw[3] != 'S') return -4;
+    return csw[12];
+}
+
+static int bot_scsi_buf(XhciState *x, const uint8_t *cdb, uint8_t cdb_len,
+                        void *buf, uint32_t len, bool dir_in) {
+    uint8_t *dbuf = x->arena_v + kOffDataBuf;
+    if (len > 0) {
+        if (!dir_in && buf) memcpy(dbuf, buf, len);
+        else memset(dbuf, 0, len);
+    }
+    int st = bot_scsi_direct(x, cdb, cdb_len, len, dir_in);
+    if (st == 0 && len > 0 && dir_in && buf) {
+        memcpy(buf, dbuf, len);
+    }
+    return st;
+}
+
+static uint32_t address_device(XhciState *x, uint32_t root_port, uint32_t route,
+                               uint32_t speed, uint32_t parent_slot, uint32_t parent_port) {
+    Trb ev = {};
+    if (!xhci_cmd(x, 0, (9u << 10), &ev)) return 0;
+    uint32_t slot = (ev.ctrl >> 24) & 0xffu;
+    if (slot == 0 || slot > kMaxSlots) return 0;
+
+    uint64_t *dcbaa = reinterpret_cast<uint64_t *>(x->arena_v + kOffDcbaa);
+    uint32_t dctx_off = slot_dev_ctx_off(slot);
+    memset(x->arena_v + dctx_off, 0, 4096);
+    dcbaa[slot] = x->arena_p + dctx_off;
+    dcache_civac(&dcbaa[slot], 8);
+    dcache_civac(x->arena_v + dctx_off, 4096);
+
+    ring_init(&x->ep0[slot], x->arena_v, x->arena_p, slot_ep0_ring_off(slot), 64);
+
+    uint32_t ep0_mps = (speed == 4 || speed == 5) ? 512u : (speed == 3 ? 64u : 8u);
+    uint8_t *ictx = x->arena_v + kOffInCtx;
+    memset(ictx, 0, 4096);
+    uint32_t *icc = reinterpret_cast<uint32_t *>(ictx);
+    icc[1] = (1u << 0) | (1u << 1);
+    uint32_t *sctx = reinterpret_cast<uint32_t *>(ictx + x->ctx_size);
+    sctx[0] = (1u << 27) | (speed << 20) | (route & 0xfffffu);
+    sctx[1] = (root_port << 16);
+    if (parent_slot && speed < 3) {
+        sctx[2] = (parent_slot & 0xffu) | ((parent_port & 0xffu) << 8);
+    }
+    uint32_t *ep0c = reinterpret_cast<uint32_t *>(ictx + 2 * x->ctx_size);
+    ep0c[1] = (3u << 1) | (4u << 3) | (ep0_mps << 16);
+    uint64_t ep0_deq = x->ep0[slot].phys | 1ull;
+    memcpy(&ep0c[2], &ep0_deq, 8);
+    ep0c[4] = 8u;
+    dcache_civac(ictx, 4096);
+
+    if (!xhci_cmd(x, x->arena_p + kOffInCtx, (11u << 10) | (slot << 24), &ev)) return 0;
+    spin_us(10000);
+    return slot;
+}
+
+static bool attach_bot_device(XhciState *x, uint32_t slot, const uint8_t *cfg, uint16_t cfg_len) {
+    uint8_t cfg_val = cfg[5];
+    int bot_intf = -1, bot_alt = 0;
+    uint8_t ep_in = 0, ep_out = 0;
+    uint16_t mps_in = 512, mps_out = 512;
+    uint8_t burst_in = 0, burst_out = 0;
+    bool in_bot = false;
+    uint8_t last_ep = 0;
+
+    for (uint16_t off = 0; off + 2 <= cfg_len; ) {
+        uint8_t blen = cfg[off], btype = cfg[off + 1];
+        if (blen < 2 || off + blen > cfg_len) break;
+        if (btype == 4 && blen >= 9) {
+            if (cfg[off + 5] == 0x08 && cfg[off + 6] == 0x06 && cfg[off + 7] == 0x50 && bot_intf < 0) {
+                in_bot = true;
+                bot_intf = cfg[off + 2];
+                bot_alt = cfg[off + 3];
+            } else {
+                in_bot = false;
+            }
+            last_ep = 0;
+        } else if (btype == 5 && blen >= 7 && in_bot) {
+            uint8_t addr = cfg[off + 2];
+            uint8_t attr = cfg[off + 3] & 3u;
+            uint16_t mps = (cfg[off + 4] | (cfg[off + 5] << 8)) & 0x7ffu;
+            if (attr == 2) {
+                if (addr & 0x80u) { ep_in = addr; mps_in = mps; }
+                else { ep_out = addr; mps_out = mps; }
+                last_ep = addr;
+            }
+        } else if (btype == 48 && blen >= 6 && in_bot && last_ep) {
+            if (last_ep == ep_in) burst_in = cfg[off + 2];
+            else if (last_ep == ep_out) burst_out = cfg[off + 2];
+        }
+        off += blen;
+    }
+
+    if (bot_intf < 0 || !ep_in || !ep_out) return false;
+    if (!xhci_ctrl_xfer(x, slot, 0x00, 9, cfg_val, 0, 0, nullptr)) return false;
+    if (bot_alt != 0) {
+        if (!xhci_ctrl_xfer(x, slot, 0x01, 11, static_cast<uint16_t>(bot_alt),
+                            static_cast<uint16_t>(bot_intf), 0, nullptr)) return false;
+    }
+
+    x->bot_slot = slot;
+    x->dci_out = static_cast<uint32_t>(ep_out & 0xfu) * 2u;
+    x->dci_in  = static_cast<uint32_t>(ep_in & 0xfu) * 2u + 1u;
+    uint32_t max_dci = x->dci_in > x->dci_out ? x->dci_in : x->dci_out;
+
+    ring_init(&x->bulk_out, x->arena_v, x->arena_p, kOffOutRing, 64);
+    ring_init(&x->bulk_in,  x->arena_v, x->arena_p, kOffInRing,  64);
+
+    uint8_t *ictx = x->arena_v + kOffInCtx;
+    memset(ictx, 0, 4096);
+    uint32_t *icc = reinterpret_cast<uint32_t *>(ictx);
+    icc[1] = (1u << 0) | (1u << x->dci_out) | (1u << x->dci_in);
+    uint32_t dctx_off = slot_dev_ctx_off(slot);
+    dcache_civac(x->arena_v + dctx_off, x->ctx_size);
+    uint32_t *sctx = reinterpret_cast<uint32_t *>(ictx + x->ctx_size);
+    memcpy(sctx, x->arena_v + dctx_off, x->ctx_size);
+    sctx[0] = (sctx[0] & ~(0x1fu << 27)) | (max_dci << 27);
+
+    uint32_t *outc = reinterpret_cast<uint32_t *>(ictx + (1 + x->dci_out) * x->ctx_size);
+    outc[1] = (3u << 1) | (2u << 3) | (static_cast<uint32_t>(burst_out) << 8)
+            | (static_cast<uint32_t>(mps_out) << 16);
+    uint64_t out_deq = x->bulk_out.phys | 1ull;
+    memcpy(&outc[2], &out_deq, 8);
+    outc[4] = 512u;
+
+    uint32_t *inc = reinterpret_cast<uint32_t *>(ictx + (1 + x->dci_in) * x->ctx_size);
+    inc[1] = (3u << 1) | (6u << 3) | (static_cast<uint32_t>(burst_in) << 8)
+           | (static_cast<uint32_t>(mps_in) << 16);
+    uint64_t in_deq = x->bulk_in.phys | 1ull;
+    memcpy(&inc[2], &in_deq, 8);
+    inc[4] = 512u;
+
+    dcache_civac(ictx, 4096);
+    Trb ev = {};
+    if (!xhci_cmd(x, x->arena_p + kOffInCtx, (12u << 10) | (slot << 24), &ev)) return false;
+
+    uint8_t cdb_inq[6] = {0x12, 0, 0, 0, 36, 0};
+    uint8_t inq[36] = {};
+    if (bot_scsi_buf(x, cdb_inq, 6, inq, 36, true) != 0) return false;
+    memset(x->vendor, 0, sizeof(x->vendor));
+    memset(x->product, 0, sizeof(x->product));
+    memcpy(x->vendor, inq + 8, 8);
+    memcpy(x->product, inq + 16, 16);
+
+    for (int tries = 0; tries < 6; ++tries) {
+        uint8_t cdb_tur[6] = {0x00, 0, 0, 0, 0, 0};
+        if (bot_scsi_buf(x, cdb_tur, 6, nullptr, 0, false) == 0) break;
+        uint8_t cdb_rs[6] = {0x03, 0, 0, 0, 18, 0};
+        uint8_t sense[18] = {};
+        bot_scsi_buf(x, cdb_rs, 6, sense, 18, true);
+        spin_us(50000);
+    }
+
+    uint8_t cdb_cap[10] = {0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    uint8_t cap[8] = {};
+    if (bot_scsi_buf(x, cdb_cap, 10, cap, 8, true) != 0) return false;
+    uint32_t last_lba = (static_cast<uint32_t>(cap[0]) << 24)
+                      | (static_cast<uint32_t>(cap[1]) << 16)
+                      | (static_cast<uint32_t>(cap[2]) << 8)
+                      | cap[3];
+    uint32_t blk_sz   = (static_cast<uint32_t>(cap[4]) << 24)
+                      | (static_cast<uint32_t>(cap[5]) << 16)
+                      | (static_cast<uint32_t>(cap[6]) << 8)
+                      | cap[7];
+    if (blk_sz == 0 || blk_sz > 4096) return false;
+    x->total_blocks = static_cast<uint64_t>(last_lba) + 1ull;
+    x->block_size = blk_sz;
+    x->ready = true;
+    printf("PlanckXhciBlock: READY [%s %s] blocks=%llu blkSz=%u (~%llu MiB)\n",
+           x->vendor, x->product,
+           (unsigned long long)x->total_blocks, x->block_size,
+           ((unsigned long long)x->total_blocks * x->block_size) >> 20);
+    return true;
+}
+
+static bool enumerate_device(XhciState *x, uint32_t root_port, uint32_t route,
+                             uint32_t speed, uint32_t parent_slot, uint32_t parent_port,
+                             int depth) {
+    uint32_t slot = address_device(x, root_port, route, speed, parent_slot, parent_port);
+    if (!slot) return false;
+
+    uint8_t dev_desc[18] = {};
+    if (!xhci_ctrl_xfer(x, slot, 0x80, 6, 0x0100, 0, 18, dev_desc)) return false;
+
+    uint8_t cfg_hdr[9] = {};
+    if (!xhci_ctrl_xfer(x, slot, 0x80, 6, 0x0200, 0, 9, cfg_hdr)) return false;
+    uint16_t cfg_len = cfg_hdr[2] | (cfg_hdr[3] << 8);
+    if (cfg_len > 1024) cfg_len = 1024;
+    uint8_t cfg[1024] = {};
+    if (!xhci_ctrl_xfer(x, slot, 0x80, 6, 0x0200, 0, cfg_len, cfg)) return false;
+
+    if (attach_bot_device(x, slot, cfg, cfg_len)) return true;
+
+    if (dev_desc[4] == 0x09 && depth < 3) {
+        uint8_t cfg_val = cfg[5];
+        if (!xhci_ctrl_xfer(x, slot, 0x00, 9, cfg_val, 0, 0, nullptr)) return false;
+
+        uint8_t hub_desc[9] = {};
+        uint16_t htype = (speed >= 4) ? 0x2a00u : 0x2900u;
+        if (!xhci_ctrl_xfer(x, slot, 0xA0, 6, htype, 0, 9, hub_desc)) return false;
+        uint8_t nports = hub_desc[2];
+        uint32_t pwr_ms = static_cast<uint32_t>(hub_desc[5]) * 2u + 100u;
+        uint8_t ttt = (hub_desc[3] >> 5) & 3u;
+
+        uint8_t intr_ep = 0, intr_iv = 12;
+        uint16_t intr_mps = 1;
+        for (uint16_t off = 0; off + 2 <= cfg_len; ) {
+            uint8_t blen = cfg[off], btype = cfg[off + 1];
+            if (blen < 2 || off + blen > cfg_len) break;
+            if (btype == 5 && blen >= 7 && (cfg[off + 3] & 3u) == 3u && (cfg[off + 2] & 0x80u)) {
+                intr_ep = cfg[off + 2];
+                intr_mps = (cfg[off + 4] | (cfg[off + 5] << 8)) & 0x7ffu;
+                intr_iv = cfg[off + 6];
+                break;
+            }
+            off += blen;
+        }
+        uint32_t intr_dci = intr_ep ? (static_cast<uint32_t>(intr_ep & 0xfu) * 2u + 1u) : 0u;
+        uint8_t *ictx = x->arena_v + kOffInCtx;
+        memset(ictx, 0, 4096);
+        uint32_t *icc = reinterpret_cast<uint32_t *>(ictx);
+        icc[1] = (1u << 0) | (intr_dci ? (1u << intr_dci) : 0u);
+        uint32_t dctx_off = slot_dev_ctx_off(slot);
+        dcache_civac(x->arena_v + dctx_off, x->ctx_size);
+        uint32_t *sctx = reinterpret_cast<uint32_t *>(ictx + x->ctx_size);
+        memcpy(sctx, x->arena_v + dctx_off, x->ctx_size);
+        uint32_t max_dci = intr_dci > 1 ? intr_dci : 1u;
+        sctx[0] = (sctx[0] & ~(0x1fu << 27)) | (max_dci << 27) | (1u << 26);
+        sctx[1] = (sctx[1] & ~(0xffu << 24)) | (static_cast<uint32_t>(nports) << 24);
+        if (speed == 3) sctx[2] = (sctx[2] & ~(3u << 16)) | (static_cast<uint32_t>(ttt) << 16);
+        if (intr_dci) {
+            Ring hr = {};
+            ring_init(&hr, x->arena_v, x->arena_p, kOffHubRing, 32);
+            uint32_t *epc = reinterpret_cast<uint32_t *>(ictx + (1 + intr_dci) * x->ctx_size);
+            uint32_t iv = intr_iv > 0 ? (intr_iv < 16 ? intr_iv : 10u) : 10u;
+            epc[0] = (iv << 16);
+            epc[1] = (3u << 1) | (7u << 3) | (static_cast<uint32_t>(intr_mps) << 16);
+            uint64_t deq = hr.phys | 1ull;
+            memcpy(&epc[2], &deq, 8);
+            epc[4] = (static_cast<uint32_t>(intr_mps) << 16) | intr_mps;
+        }
+        dcache_civac(ictx, 4096);
+        Trb ev = {};
+        if (!xhci_cmd(x, x->arena_p + kOffInCtx, (12u << 10) | (slot << 24), &ev)) return false;
+
+        if (speed >= 4) {
+            xhci_ctrl_xfer(x, slot, 0x20, 12, static_cast<uint16_t>(depth), 0, 0, nullptr);
+        }
+        for (uint8_t hp = 1; hp <= nports; ++hp) {
+            xhci_ctrl_xfer(x, slot, 0x23, 3, 8, hp, 0, nullptr);
+        }
+        spin_us(pwr_ms * 1000u);
+
+        for (uint8_t hp = 1; hp <= nports; ++hp) {
+            uint8_t pst[4] = {};
+            if (!xhci_ctrl_xfer(x, slot, 0xA3, 0, 0, hp, 4, pst)) continue;
+            uint16_t st = pst[0] | (pst[1] << 8);
+            if (!(st & 1u)) continue;
+
+            if (!xhci_ctrl_xfer(x, slot, 0x23, 3, 4, hp, 0, nullptr)) continue;
+            for (int t = 0; t < 200; ++t) {
+                spin_us(1000);
+                if (!xhci_ctrl_xfer(x, slot, 0xA3, 0, 0, hp, 4, pst)) break;
+                st = pst[0] | (pst[1] << 8);
+                if (!(st & (1u << 4)) && (st & (1u << 1))) break;
+            }
+            xhci_ctrl_xfer(x, slot, 0x23, 1, 20, hp, 0, nullptr);
+            xhci_ctrl_xfer(x, slot, 0x23, 1, 16, hp, 0, nullptr);
+            spin_us(20000);
+
+            if (!xhci_ctrl_xfer(x, slot, 0xA3, 0, 0, hp, 4, pst)) continue;
+            st = pst[0] | (pst[1] << 8);
+            if (!(st & (1u << 1))) continue;
+
+            uint32_t cspd = (speed >= 4) ? 4u
+                          : ((st & (1u << 10)) ? 3u : ((st & (1u << 9)) ? 2u : 1u));
+            uint32_t croute = route | (static_cast<uint32_t>(hp & 0xfu) << (depth * 4));
+            if (enumerate_device(x, root_port, croute, cspd, slot, hp, depth + 1)) return true;
+        }
+    }
+    return false;
+}
+
+static bool xhci_bringup(XhciState *x) {
+    memset(x, 0, sizeof(*x));
+    x->base = ml_io_map(0x0a600000ul, 0xd000);
+    if (!x->base) return false;
+
+    uint32_t cap0  = mmio32(x->base, 0x00);
+    uint32_t hcsp1 = mmio32(x->base, 0x04);
+    uint32_t hcsp2 = mmio32(x->base, 0x08);
+    uint32_t hccp1 = mmio32(x->base, 0x10);
+    uint32_t dboff = mmio32(x->base, 0x14) & ~3u;
+    uint32_t rtsoff = mmio32(x->base, 0x18) & ~0x1fu;
+
+    x->op = x->base + (cap0 & 0xffu);
+    x->db = x->base + dboff;
+    x->rt = x->base + rtsoff;
+    x->ctx_size = (hccp1 & (1u << 2)) ? 64u : 32u;
+    x->max_slots = hcsp1 & 0xffu;
+    x->max_ports = (hcsp1 >> 24) & 0xffu;
+    x->max_scratch = (((hcsp2 >> 21) & 0x1fu) << 5) | ((hcsp2 >> 27) & 0x1fu);
+
+    x->arena_v = g_xhci_arena;
+    x->arena_p = kvtophys(reinterpret_cast<uintptr_t>(x->arena_v));
+    if (!x->arena_p) return false;
+    for (size_t off = 4096; off < kArenaSize; off += 4096) {
+        if (kvtophys(reinterpret_cast<uintptr_t>(x->arena_v + off)) != x->arena_p + off) return false;
+    }
+    memset(x->arena_v, 0, kArenaSize);
+
+    uint32_t cmd = mmio32(x->op, 0x00);
+    if (cmd & 1u) {
+        mmio32_w(x->op, 0x00, cmd & ~1u);
+        for (int i = 0; i < 100 && !(mmio32(x->op, 0x04) & 1u); ++i) spin_us(1000);
+    }
+    mmio32_w(x->op, 0x00, (1u << 1));
+    for (int i = 0; i < 500; ++i) {
+        if (!(mmio32(x->op, 0x00) & 2u) && !(mmio32(x->op, 0x04) & (1u << 11))) break;
+        spin_us(1000);
+    }
+    mmio32_w(x->op, 0x38, kMaxSlots);
+
+    uint64_t *dcbaa = reinterpret_cast<uint64_t *>(x->arena_v + kOffDcbaa);
+    if (x->max_scratch > 0) {
+        uint32_t sp_n = x->max_scratch > 32 ? 32 : x->max_scratch;
+        uint64_t *sp_arr = reinterpret_cast<uint64_t *>(x->arena_v + kOffSpArr);
+        for (uint32_t i = 0; i < sp_n; ++i) {
+            sp_arr[i] = x->arena_p + kOffSpPages + static_cast<uint64_t>(i) * 4096ull;
+        }
+        dcbaa[0] = x->arena_p + kOffSpArr;
+    }
+    mmio64_w(x->op, 0x30, x->arena_p + kOffDcbaa);
+
+    ring_init(&x->cmd, x->arena_v, x->arena_p, kOffCmdRing, 64);
+    mmio64_w(x->op, 0x18, x->cmd.phys | 1ull);
+
+    x->evt_v = reinterpret_cast<Trb *>(x->arena_v + kOffEvtRing);
+    x->evt_p = x->arena_p + kOffEvtRing;
+    x->evt_size = 128;
+    x->evt_deq = 0;
+    x->evt_cycle = 1;
+    ErstEntry *erst = reinterpret_cast<ErstEntry *>(x->arena_v + kOffErst);
+    erst[0].base = x->evt_p;
+    erst[0].size = x->evt_size;
+    erst[0].rsvd = 0;
+
+    dcache_civac(x->arena_v, kArenaSize);
+
+    uintptr_t ir0 = x->rt + 0x20;
+    mmio32_w(ir0, 0x00, 0);
+    mmio32_w(ir0, 0x08, 1);
+    mmio64_w(ir0, 0x18, x->evt_p);
+    mmio64_w(ir0, 0x10, x->arena_p + kOffErst);
+
+    mmio32_w(x->op, 0x00, 1u);
+    for (int i = 0; i < 100 && (mmio32(x->op, 0x04) & 1u); ++i) spin_us(1000);
+
+    spin_us(150000);
+    for (uint32_t p = 1; p <= x->max_ports; ++p) {
+        uint32_t p_off = 0x400 + (p - 1) * 0x10;
+        uint32_t ps = mmio32(x->op, p_off);
+        if (!(ps & 1u)) continue;
+        if (!(ps & 2u)) {
+            mmio32_w(x->op, p_off, 0x00000210u);
+            for (int i = 0; i < 300; ++i) {
+                ps = mmio32(x->op, p_off);
+                if (!(ps & (1u << 4)) && (ps & 2u)) break;
+                spin_us(1000);
+            }
+            mmio32_w(x->op, p_off, 0x00fe0200u);
+            spin_us(20000);
+            ps = mmio32(x->op, p_off);
+        }
+        if (!(ps & 2u)) continue;
+        uint32_t speed = (ps >> 10) & 0xfu;
+        if (enumerate_device(x, p, 0, speed, 0, 0, 0)) return true;
+    }
+    return false;
+}
+
+} // namespace
+
+class PlanckXhciBlock : public IOBlockStorageDevice {
+    OSDeclareDefaultStructors(PlanckXhciBlock)
+    IOLock *gate = nullptr;
+    XhciState *xhci = nullptr;
+
+    IOReturn transferBlocks(uint64_t lba, uint32_t nblks, bool is_read) {
+        if (lba > 0xffffffffull || nblks == 0 || nblks > 0xffffu) return kIOReturnBadArgument;
+        uint8_t cdb[10] = {
+            static_cast<uint8_t>(is_read ? 0x28u : 0x2Au),
+            0,
+            static_cast<uint8_t>((lba >> 24) & 0xffu),
+            static_cast<uint8_t>((lba >> 16) & 0xffu),
+            static_cast<uint8_t>((lba >> 8) & 0xffu),
+            static_cast<uint8_t>(lba & 0xffu),
+            0,
+            static_cast<uint8_t>((nblks >> 8) & 0xffu),
+            static_cast<uint8_t>(nblks & 0xffu),
+            0
+        };
+        uint32_t bytes = nblks * xhci->block_size;
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            int st = bot_scsi_direct(xhci, cdb, 10, bytes, is_read);
+            if (st == 0) return kIOReturnSuccess;
+            if (st == 1 && attempt == 0) {
+                uint8_t rs[6] = {0x03, 0, 0, 0, 18, 0};
+                uint8_t sense[18] = {};
+                bot_scsi_buf(xhci, rs, 6, sense, 18, true);
+                continue;
+            }
+            return kIOReturnIOError;
+        }
+        return kIOReturnIOError;
+    }
+
+public:
+    bool start(IOService *provider) override {
+        if (!IOBlockStorageDevice::start(provider)) return false;
+        if (!g_xhci.ready) {
+            printf("PlanckXhciBlock: start() skipped (no USB-C mass storage)\n");
+            return false;
+        }
+        xhci = &g_xhci;
+        gate = IOLockAlloc();
+        if (!gate) return false;
+        setProperty("device-type", "Generic");
+        OSReturn r_sf = OSKext::loadKextWithIdentifier(
+            "com.apple.iokit.IOStorageFamily", false, false,
+            kOSKextExcludeNone, kOSKextExcludeNone, nullptr);
+        OSReturn r_apfs = OSKext::loadKextWithIdentifier(
+            "com.apple.filesystems.apfs", false, false,
+            kOSKextExcludeNone, kOSKextExcludeNone, nullptr);
+        const OSSymbol *drvSym = OSSymbol::withCStringNoCopy("IOBlockStorageDriver");
+        const OSMetaClass *drvMeta = drvSym ? OSMetaClass::getMetaClassWithName(drvSym) : nullptr;
+        OSSafeReleaseNULL(drvSym);
+        printf("PlanckXhciBlock: start() OK sf=0x%x apfs=0x%x cast=%p drv=%p\n",
+               (unsigned)r_sf, (unsigned)r_apfs,
+               this->metaCast("IOBlockStorageDevice"),
+               drvMeta);
+        SInt32 gen = 0;
+        OSOrderedSet *matches = gIOCatalogue ? gIOCatalogue->findDrivers(this, &gen) : nullptr;
+        printf("PlanckXhciBlock: findDrivers count=%u gen=%d\n",
+               matches ? matches->getCount() : 0u, (int)gen);
+        if (matches) {
+            OSCollectionIterator *it = OSCollectionIterator::withCollection(matches);
+            if (it) {
+                while (OSDictionary *d = OSDynamicCast(OSDictionary, it->getNextObject())) {
+                    OSString *cls = OSDynamicCast(OSString, d->getObject("IOClass"));
+                    printf("PlanckXhciBlock:   cand IOClass=%s\n",
+                           cls ? cls->getCStringNoCopy() : "?");
+                }
+                it->release();
+            }
+            matches->release();
+        }
+        registerService();
+        return true;
+    }
+
+    void free() override {
+        if (gate) { IOLockFree(gate); gate = nullptr; }
+        IOBlockStorageDevice::free();
+    }
+
+    IOReturn doEjectMedia() override { return kIOReturnUnsupported; }
+    IOReturn doFormatMedia(UInt64) override { return kIOReturnUnsupported; }
+    UInt32 doGetFormatCapacities(UInt64 *, UInt32) const override { return 0; }
+    char *getVendorString() override {
+        static bool logged = false;
+        if (!logged) {
+            logged = true;
+            printf("PlanckXhciBlock: acceptNewMedia -> getVendorString=[%s]\n", xhci->vendor);
+        }
+        return xhci->vendor[0] ? xhci->vendor : const_cast<char *>("PlanckUSB");
+    }
+    char *getProductString() override { return xhci->product[0] ? xhci->product : const_cast<char *>("USB-C Mass Storage"); }
+    char *getRevisionString() override { return const_cast<char *>("1.0"); }
+    char *getAdditionalDeviceInfoString() override { return const_cast<char *>("DWC3 xHCI BOT"); }
+    IOReturn reportBlockSize(UInt64 *value) override {
+        *value = xhci->block_size;
+        printf("PlanckXhciBlock: reportBlockSize=%u\n", xhci->block_size);
+        return kIOReturnSuccess;
+    }
+    IOReturn reportEjectability(bool *value) override {
+        *value = false;
+        printf("PlanckXhciBlock: reportEjectability=false\n");
+        return kIOReturnSuccess;
+    }
+    IOReturn reportMaxValidBlock(UInt64 *value) override {
+        *value = xhci->total_blocks - 1;
+        printf("PlanckXhciBlock: reportMaxValidBlock=%llu\n", (unsigned long long)(xhci->total_blocks - 1));
+        return kIOReturnSuccess;
+    }
+    IOReturn reportMediaState(bool *present, bool *changed) override {
+        *present = xhci->ready;
+        if (changed) *changed = false;
+        printf("PlanckXhciBlock: reportMediaState present=%u\n", xhci->ready ? 1u : 0u);
+        return kIOReturnSuccess;
+    }
+    IOReturn reportRemovability(bool *value) override {
+        *value = false;
+        printf("PlanckXhciBlock: reportRemovability=false\n");
+        return kIOReturnSuccess;
+    }
+    IOReturn reportWriteProtection(bool *value) override {
+        *value = false;
+        printf("PlanckXhciBlock: reportWriteProtection=false\n");
+        return kIOReturnSuccess;
+    }
+    IOReturn doSynchronizeCache() override {
+        if (!xhci || !xhci->ready) return kIOReturnNotReady;
+        IOLockLock(gate);
+        uint8_t cdb[10] = {0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+        bot_scsi_direct(xhci, cdb, 10, 0, false);
+        IOLockUnlock(gate);
+        return kIOReturnSuccess;
+    }
+    IOReturn doSynchronize(UInt64, UInt64, IOOptionBits) override { return doSynchronizeCache(); }
+    IOReturn getWriteCacheState(bool *value) override { *value = false; return kIOReturnSuccess; }
+    IOReturn setWriteCacheState(bool) override { return kIOReturnUnsupported; }
+
+    IOReturn doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block, UInt64 count,
+                              IOStorageAttributes *, IOStorageCompletion *completion) override {
+        static uint32_t io_enter_count = 0;
+        static uint32_t io_log_count = 0;
+        uint32_t eidx = ++io_enter_count;
+        if (eidx <= 6) {
+            printf("PlanckXhciBlock: ENTER IO#%u dir=%u lba=%llu cnt=%llu len=%llu\n",
+                   eidx, buffer ? (unsigned)buffer->getDirection() : 99u,
+                   (unsigned long long)block, (unsigned long long)count,
+                   buffer ? (unsigned long long)buffer->getLength() : 0ull);
+        }
+        if (!buffer || !completion || !completion->action || !count ||
+            block >= xhci->total_blocks || count > xhci->total_blocks - block) {
+            printf("PlanckXhciBlock: BADARG IO#%u buf=%p comp=%p act=%p\n",
+                   eidx, buffer, completion, completion ? (void *)completion->action : nullptr);
+            return kIOReturnBadArgument;
+        }
+        bool is_read = (buffer->getDirection() == kIODirectionIn);
+        uint32_t bsz = xhci->block_size;
+        uint64_t total_bytes = count * bsz;
+        if (buffer->getLength() < total_bytes) return kIOReturnBadArgument;
+
+        uint32_t max_blks = kDataBufBytes / bsz;
+        uint8_t *dbuf = xhci->arena_v + kOffDataBuf;
+        uint64_t done_blks = 0;
+        IOReturn result = kIOReturnSuccess;
+
+        IOLockLock(gate);
+        while (done_blks < count) {
+            uint32_t chunk = static_cast<uint32_t>((count - done_blks > max_blks) ? max_blks : (count - done_blks));
+            uint32_t bytes = chunk * bsz;
+            uint64_t off = done_blks * bsz;
+            if (!is_read) {
+                if (buffer->readBytes(off, dbuf, bytes) != bytes) {
+                    result = kIOReturnIOError;
+                    break;
+                }
+            }
+            result = transferBlocks(block + done_blks, chunk, is_read);
+            if (result != kIOReturnSuccess) break;
+            if (is_read) {
+                if (buffer->writeBytes(off, dbuf, bytes) != bytes) {
+                    result = kIOReturnIOError;
+                    break;
+                }
+            }
+            done_blks += chunk;
+        }
+        uint32_t idx = ++io_log_count;
+        if (idx <= 8 || result != kIOReturnSuccess) {
+            printf("PlanckXhciBlock: IO#%u %s lba=%llu cnt=%llu res=0x%x\n",
+                   idx, is_read ? "R" : "W",
+                   (unsigned long long)block, (unsigned long long)count,
+                   (unsigned)result);
+        }
+        IOLockUnlock(gate);
+
+        completion->action(completion->target, completion->parameter, result, done_blks * bsz);
+        return kIOReturnSuccess;
+    }
+};
+
+OSDefineMetaClassAndStructors(PlanckXhciBlock, IOBlockStorageDevice)
+
+namespace {
+
+static void planck_xhci_startup(void) {
+    printf("PlanckXhciBlock: early xHCI bringup starting...\n");
+    if (!xhci_bringup(&g_xhci)) {
+        printf("PlanckXhciBlock: early xHCI bringup found no mass storage\n");
+    }
+}
+
+STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, planck_xhci_startup);
+
+} // namespace
+''')
+
+arguments = record['arguments']
+command = []
+index = 0
+while index < len(arguments):
+    value = arguments[index]
+    if value == record['file']:
+        command.append(str(source))
+    elif value == '-o':
+        command.extend(['-o', str(object_file)])
+        index += 1
+    elif value == '-Xclang' and index + 1 < len(arguments) and arguments[index + 1].startswith('-W'):
+        index += 1
+    elif not value.startswith('-W'):
+        command.append(value)
+    index += 1
+
+command.extend([
+    '-Wall', '-Wextra', '-Wno-unused-parameter',
+    '-Wno-c99-designator', '-Wno-reorder-init-list',
+    '-Wno-deprecated-enum-enum-conversion', '-Wno-unnecessary-virtual-specifier',
+    '-mgeneral-regs-only',
+    '-I', str(ROOT / '.cache/xnu-work/osfmk'),
+    '-I', str(ROOT / 'build/storage-abi/include'),
+])
+
+subprocess.run(command, cwd=record['directory'], check=True)
+
+# Bind undefined IOBlockStorageDevice symbols to the pinned 21H461 prelinked
+# com.apple.iokit.IOStorageFamily addresses (slide = -0x1000000).
+STORAGE_BINDINGS = {
+    '__ZTV20IOBlockStorageDevice': 0xfffffff005cb44c0,
+    '__ZN20IOBlockStorageDevice10gMetaClassE': 0xfffffff006add1d0,
+    '__ZN20IOBlockStorageDeviceC2EPK11OSMetaClass': 0xfffffff00496ed98,
+    '__ZN20IOBlockStorageDeviceD2Ev': 0xfffffff00496edb8,
+    '__ZN20IOBlockStorageDevice4initEP12OSDictionary': 0xfffffff00496ee30,
+    '__ZNK20IOBlockStorageDevice11getPropertyEPK8OSSymbol': 0xfffffff00496ee88,
+    '__ZN20IOBlockStorageDevice13setPropertiesEP8OSObject': 0xfffffff00496ef38,
+    '__ZN20IOBlockStorageDevice18getWriteCacheStateEPb': 0xfffffff00496f038,
+    '__ZN20IOBlockStorageDevice18setWriteCacheStateEb': 0xfffffff00496f044,
+    '__ZN20IOBlockStorageDevice11requestIdleEv': 0xfffffff00496f050,
+    '__ZN20IOBlockStorageDevice7doUnmapEP26IOBlockStorageDeviceExtentjj': 0xfffffff00496f05c,
+    '__ZN20IOBlockStorageDevice13doSetPriorityEP26IOBlockStorageDeviceExtentjh': 0xfffffff00496f068,
+    '__ZN20IOBlockStorageDevice18doSynchronizeCacheEv': 0xfffffff00496f074,
+    '__ZN20IOBlockStorageDevice13doSynchronizeEyyj': 0xfffffff00496f080,
+    '__ZN20IOBlockStorageDevice20doGetProvisionStatusEyyPjP35IOBlockStorageProvisionDeviceExtenty': 0xfffffff00496f08c,
+}
+
+undef_out = subprocess.check_output(['xcrun', 'nm', '-u', str(object_file)], text=True)
+needed = sorted({line.strip() for line in undef_out.splitlines() if 'IOBlockStorageDevice' in line})
+missing = [sym for sym in needed if sym not in STORAGE_BINDINGS]
+if missing:
+    raise SystemExit(f'Missing IOBlockStorageDevice bindings: {missing}')
+
+target = next(v for v in record['arguments'] if v.startswith('--target='))
+asm_file = output / 'StorageBindings.S'
+bind_obj = output / 'StorageBindings.o'
+asm_file.write_text(''.join(
+    f'.globl {sym}\n.set {sym}, {STORAGE_BINDINGS[sym]:#x}\n' for sym in needed
+))
 subprocess.run([
-    record['arguments'][0], target, '-c', '-mkernel', '-O2', '-fno-builtin',
-    '-fno-common', '-nostdlibinc', '-mgeneral-regs-only',
-    str(source), '-o', str(object_file),
+    record['arguments'][0], target, '-c', str(asm_file), '-o', str(bind_obj),
 ], check=True)
+
 archive.unlink(missing_ok=True)
-subprocess.run(['xcrun', 'ar', 'rcs', archive, object_file], check=True)
-print(f'planck shim: {archive}')
+subprocess.run(['xcrun', 'ar', 'rcs', archive, object_file, bind_obj], check=True)
+print(f'planck shim: {archive} ({len(needed)} storage bindings)')

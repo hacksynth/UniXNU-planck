@@ -32,6 +32,8 @@ GIC_REDIST_SIZE = 0x100000
 GIC_REDIST_STRIDE = 0x20000
 TIMEBASE = 19200000
 EXCLUDED_SLOTS = 64
+PANIC_LOG_ADDRESS = 0x27C760000   # inside the last conventional descriptor, which ends at 0x27C7A0000
+PANIC_LOG_SIZE = 0x40000          # DarwinBoot reserves it as EfiLoaderData, so the window excludes it
 
 
 def node(name, properties=(), children=()):
@@ -89,17 +91,26 @@ def main():
     parser.add_argument('--packed-data-ramdisk', action='store_true', help='Hand off validated DBRDISK1 bytes to the native sparse block driver, without a dense memdev alias')
     parser.add_argument('--data-ramdisk', action='store_true',
                         help='/chosen/memory-map RAMDisk placeholder; the loader fills in the real range for a scratch Data seed')
+    parser.add_argument('--root-ramdisk', action='store_true',
+                        help='/chosen/memory-map RAMDisk placeholder; the loader fills in the real range of an APFS root image '
+                             'supplied as the boot entry initrd (rd=md0)')
     parser.add_argument('--persistent-data', action='store_true',
                         help='The Data disk keeps its writes across boots (sheng-data-persist): no ephemeral-storage, so first-boot data migration runs')
     parser.add_argument('--trust-cache', action='store_true', help='Zeroed TrustCache sidecar handoff placeholder')
     parser.add_argument('--gpu-addon', action='store_true', help='Zeroed GpuAddon sidecar handoff placeholder (the loader fills in kernel.macho.gpuaddon)')
     parser.add_argument('--text-fixup', action='append', default=[],
                         help='/chosen/text-fixups entry <file name>,<file offset>,<original>,<replacement> for the kernel\'s signed-text fixups')
+    parser.add_argument('--no-amfi-platform-only', action='store_true',
+                        help='write amfi-only-platform-code = 0 (policy off) instead of 1. The node must stay: '
+                             'this kernel panics without it ("AMFI: no amfi-only-platform-code device tree node!" '
+                             '@AppleMobileFileIntegrity.cpp:5026); an unsigned bring-up pid 1 needs AMFI out of the way')
     args = parser.parse_args()
     if (args.unique_chip_id is None) != (args.chip_id is None):
         parser.error('--unique-chip-id and --chip-id must be supplied together')
     if args.unique_chip_id is not None and not (0 < args.unique_chip_id < 1 << 64 and 0 < args.chip_id < 1 << 32):
         parser.error('--unique-chip-id must fit 8 bytes and --chip-id 4 bytes, both nonzero')
+    if args.root_ramdisk and (args.data_ramdisk or args.packed_data_ramdisk):
+        parser.error('--root-ramdisk cannot be combined with a Data ramdisk')
     if args.owned_memory_size is not None and (
             not 0x10000000 <= args.owned_memory_size <= 0x200000000
             or args.owned_memory_size % 0x200000):
@@ -150,6 +161,17 @@ def main():
                            if args.owned_memory_size else [] ),
                         ('dram-base', struct.pack('<Q', DRAM_BASE)),
                         ('dram-size', struct.pack('<Q', args.dram_size)),
+                        # PE_i_can_has_debugger() reads this and nothing else. AMFI refuses
+                        # amfi_get_out_of_my_way / cs_enforcement_disable / amfi_allow_any_signature
+                        # and panics ("can't has cs_enforcement_disable") when it is absent, and
+                        # the unsigned bring-up pid 1 needs those boot args. 1 = this device has a
+                        # debugger; it also makes the panic log carry the boot args and device
+                        # identity, which is what the bring-up log needs.
+                        ('debug-enabled', struct.pack('<I', 1)),
+                        # Persistent XNU panic region (pexpert/arm/pe_init.c check_for_panic_log).
+                        # DarwinBoot never allocates over the excluded tail and exports the contents
+                        # to the ESP on the following boot.
+                        ('embedded-panic-log-size', struct.pack('<I', PANIC_LOG_SIZE)),
                         # Image4 hash algorithm. The target iPad's DT specifies sha2-384 in /chosen; this
                         # selects the algorithm only and asserts nothing about Apple silicon or fuses.
                         ('crypto-hash-method', b'sha2-384\0'),
@@ -157,17 +179,22 @@ def main():
                                                '<key>IOPropertyMatch</key><dict><key>UUID</key><string>' +
                                                args.root_match_volume_uuid.upper() + '</string></dict></dict>\0').encode())]
                            if args.root_match_volume_uuid else [] ),
-                        # Strict policy for the original AMFI: platform code only. This keeps AMFI
-                        # enforcing; it does not relax it.
-                        ('amfi-only-platform-code', struct.pack('<I', 1)),
+                        # _initializeAppleMobileFileIntegrity() reads this 4-byte /chosen property and
+                        # panics when the node is missing; only the value is the policy. 1 = strict
+                        # platform-code-only enforcement, 0 = policy off.
+                        ('amfi-only-platform-code', struct.pack('<I', 0 if args.no_amfi_platform_only else 1)),
                         *([('text-fixups', b''.join(f.encode() + b'\0' for f in args.text_fixup))] if args.text_fixup else []),
                         *empty_nvram_proxy()],
-             [node('memory-map', ([("PackedRAMDisk" if args.packed_data_ramdisk else "RAMDisk", bytes(16))] if (args.data_ramdisk or args.packed_data_ramdisk) else []) +
+             [node('memory-map', ([("RAMDisk", bytes(16))] if args.root_ramdisk else []) +
+                                 ([("PackedRAMDisk" if args.packed_data_ramdisk else "RAMDisk", bytes(16))] if (args.data_ramdisk or args.packed_data_ramdisk) else []) +
                                  ([('TrustCache', bytes(16))] if args.trust_cache else []) +
                                  ([('GpuAddon', bytes(16))] if args.gpu_addon else [])),
               # Read by the original AppleImage4 at start-up; present and empty here.
               node('manifest-properties')]),
         node('cpus', children=cpus),
+        # Physical address and size of the panic region. XNU maps it with ml_io_map_wcomb and
+        # writes panic() text there; reg[1] is the memory region size, not the log length.
+        node('pram', [('reg', struct.pack('<QQ', PANIC_LOG_ADDRESS, PANIC_LOG_SIZE))]),
         *([node('psci', [('compatible', b'arm,psci-1.0\0'), ('method', args.psci_method.encode() + b'\0')])] if len(cpus) > 1 else []),
         # Suspend/resume is not implemented for this board. Use the original
         # root-domain policy input rather than allowing the CPU to park forever.

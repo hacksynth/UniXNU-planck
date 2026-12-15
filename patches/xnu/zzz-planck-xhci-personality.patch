@@ -1,0 +1,19 @@
+diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
+index 1111111..2222222 100644
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -102,7 +102,14 @@
+     "     'IOClass'         = NativeUfs;"
+     "     'IOMatchCategory' = NativeUfsRoot;"
+     "     'IOProviderClass' = IOPlatformExpertDevice;"
+     "     'IOProbeScore'    = 500:32;"
+     "   }"
+ #endif
++    "   ,{"
++    "     'IOClass'         = PlanckXhciBlock;"
++    "     'IOMatchCategory' = PlanckXhciBlock;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOResourceMatch' = IOBSD;"
++    "     'IOProbeScore'    = 1000:32;"
++    "   }"
+     ")";
