@@ -561,6 +561,10 @@ void native_legacy_frame_observed(unsigned kind, uint64_t count, uint64_t minx, 
 void native_legacy_frame_colors_observed(const uint32_t *, const uint64_t *, uint64_t) {}
 void native_legacy_swap_stage(unsigned) {}
 void native_legacy_vsync_observed(unsigned, unsigned) {}
+void vc_progress_set(boolean_t enable, uint32_t vc_delay);
+
+static bool g_planck_console_handed_off = false;
+
 void native_legacy_swap_validation_observed(bool accepted, unsigned reason, const void *request, const void *surface) {
     uint32_t n = native_legacy_swap_validation_calls;
     native_legacy_swap_validation_calls = n + 1;
@@ -568,6 +572,12 @@ void native_legacy_swap_validation_observed(bool accepted, unsigned reason, cons
     native_legacy_swap_validation_reason = reason;
     native_legacy_swap_request = (uintptr_t)request;
     native_legacy_swap_surface = (uintptr_t)surface;
+    if (accepted && !g_planck_console_handed_off) {
+        g_planck_console_handed_off = true;
+        printf("PlanckDisplay: handing off screen console to iPadOS on first frame!\n");
+        vc_progress_set(FALSE, 0);
+        PE_initialize_console(nullptr, kPEDisableScreen);
+    }
     if (n < 24 || (!accepted && n < 48)) {
         printf("PlanckDisplay: swap #%u acc=%u reason=%u surf=%llx\n",
                n, accepted ? 1u : 0u, reason, (uint64_t)(uintptr_t)surface);

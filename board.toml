@@ -109,6 +109,8 @@ kernel_args = [
   "no-lc=1",
   "disable-watchdogd=1",
   "staged-apps=1",
+  "smp=1",
+  "armcpu-self-ipi=1",
 ]
 
 [payload.adt]

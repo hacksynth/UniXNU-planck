@@ -54,7 +54,7 @@ index 1111111..2222222 100644
 +	}
  
  #if DEVELOPMENT || DEBUG
-@@ -8175,4 +8189,291 @@
+@@ -8175,4 +8189,353 @@
   */
 +void planck_diag_heartbeat(uint32_t secs);
 +void
@@ -69,8 +69,12 @@ index 1111111..2222222 100644
 +	extern volatile uint32_t native_legacy_retirement_calls;
 +	extern volatile uint32_t native_aks_opens;
 +	extern volatile uint32_t native_aks_calls;
-+	printf("PlanckHB[t=%us]: disp(cli=%u swap=%u res=%u/%u xfer=%u/0x%x ret=%u) aks=%u/%u\n",
-+	    secs, native_legacy_client_calls, native_legacy_swap_validation_calls,
++	extern volatile uint32_t armcpu_smp_running;
++	extern volatile uint32_t armcpu_smp_requested;
++	extern volatile uint64_t armcpu_timer_interrupts;
++	printf("PlanckHB[t=%us]: smp=%u/%u irq=%llu disp(cli=%u swap=%u res=%u/%u xfer=%u/0x%x ret=%u) aks=%u/%u\n",
++	    secs, armcpu_smp_running, armcpu_smp_requested, (unsigned long long)armcpu_timer_interrupts,
++	    native_legacy_client_calls, native_legacy_swap_validation_calls,
 +	    native_legacy_swap_validation_result, native_legacy_swap_validation_reason,
 +	    native_legacy_transfer_calls, (unsigned)native_legacy_transfer_status,
 +	    native_legacy_retirement_calls, native_aks_opens, native_aks_calls);
@@ -234,6 +238,55 @@ index 1111111..2222222 100644
 +    "<key>com.apple.modelcatalogd</key><true/>"
 +    "</dict></plist>\n";
 +
++static const char planck_frontboard_plist[] =
++    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
++    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
++    "<plist version=\"1.0\"><dict>"
++    "<key>FBLaunchWatchdogScale</key><real>20.0</real>"
++    "</dict></plist>\n";
++
++static const char planck_springboard_plist[] =
++    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
++    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
++    "<plist version=\"1.0\"><dict>"
++    "<key>BKNoWatchdogs</key><true/>"
++    "<key>FBLaunchWatchdogScale</key><real>20.0</real>"
++    "<key>FBLaunchWatchdogExceptions</key><dict><key>com.apple.purplebuddy</key><real>100.0</real></dict>"
++    "<key>MCForceShowCloudConfigurationUI</key><false/>"
++    "<key>SBDisableAutoDim</key><true/>"
++    "<key>SBDontDimOrLockOnAC</key><true/>"
++    "<key>SBDisableIdleSleep</key><true/>"
++    "</dict></plist>\n";
++
++static int
++planck_write_plist(const char *path, const char *data, int len, uid_t uid, gid_t gid, vfs_context_t ctx)
++{
++	vnode_t vp = NULLVP;
++	int err = vnode_open(path, O_CREAT | O_TRUNC | FWRITE | O_NOFOLLOW, 0644, 0, &vp, ctx);
++	if (err) {
++		return err;
++	}
++	int resid = 0;
++	err = vn_rdwr(UIO_WRITE, vp, (caddr_t)(uintptr_t)data, len, 0,
++	    UIO_SYSSPACE, IO_NOAUTH | IO_UNIT, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++	if (!err && resid) {
++		err = EIO;
++	}
++	if (!err) {
++		struct vnode_attr va;
++		VATTR_INIT(&va);
++		VATTR_SET(&va, va_mode, 0644);
++		VATTR_SET(&va, va_uid, uid);
++		VATTR_SET(&va, va_gid, gid);
++		err = vnode_setattr(vp, &va, ctx);
++	}
++	if (!err) {
++		err = VNOP_FSYNC(vp, MNT_WAIT, ctx);
++	}
++	int cerr = vnode_close(vp, FWRITE, ctx);
++	return err ? err : cerr;
++}
++
 +static int
 +planck_boot_watchdog_policy(proc_t p, user_addr_t scratch)
 +{
@@ -340,13 +393,22 @@ index 1111111..2222222 100644
 +	}
 +	printf("PlanckWatchdogPolicy: disabled.plist written (%zu bytes, err=%d)\n",
 +	    sizeof(planck_disabled_plist) - 1, error);
++	{
++		int fb_err = planck_write_plist(
++		    "/private/var/mobile/Library/Preferences/com.apple.frontboard.plist",
++		    planck_frontboard_plist, (int)(sizeof(planck_frontboard_plist) - 1), 501, 501, ctx);
++		int sb_err = planck_write_plist(
++		    "/private/var/mobile/Library/Preferences/com.apple.springboard.plist",
++		    planck_springboard_plist, (int)(sizeof(planck_springboard_plist) - 1), 501, 501, ctx);
++		printf("PlanckUiPrefs: frontboard=%d springboard=%d (no-auto-dim, watchdog x20)\n", fb_err, sb_err);
++	}
 +	return error;
 +}
 +#endif
  void
  load_init_program(proc_t p)
  {
-@@ -8203,4 +8504,9 @@
+@@ -8203,4 +8566,9 @@
  	if (policy_error) panic("sheng watchdog launch policy failed: %d", policy_error);
  	boot_progress_stage("temporary watchdog launch policy ready");
 +#else

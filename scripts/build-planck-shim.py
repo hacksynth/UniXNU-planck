@@ -892,7 +892,9 @@ static void planck_bootlog_flusher(void *, wait_result_t) {
     for (;;) {
         IOSleep(1000);
         ++secs;
-        if ((secs == 25 || secs == 45 || secs == 70 || secs == 100 || secs == 140 || secs == 180) &&
+        if ((secs == 15 || secs == 30 || secs == 50 || secs == 75 || secs == 100 ||
+             secs == 130 || secs == 160 || secs == 190 || secs == 220 || secs == 260 ||
+             (secs >= 300 && (secs % 60) == 0)) &&
             &planck_diag_heartbeat) {
             planck_diag_heartbeat(secs);
         }
