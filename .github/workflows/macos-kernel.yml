@@ -39,13 +39,22 @@ jobs:
           path: device
           persist-credentials: false
 
+      # The device repository's patches/xnu module shadows the upstream
+      # patches/xnu module in the assembled tree (device modules win), so
+      # without this merge only the two planck patches would be applied and
+      # they fail: their context depends on upstream patches
+      # (native-aes-personality, zzz-boot-progress, ...). Merge the upstream
+      # series into the device directory so the tree sees the full series.
+      - name: Merge upstream XNU patches into device patches
+        run: cp src/patches/xnu/*.patch device/patches/xnu/
+
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
         with:
           python-version: "3.13"
 
       - name: Install host tools
         run: |
-          brew install llvm lld mtools dtc
+          brew install llvm lld mtools dtc cmake ninja
           if ! command -v unifdef >/dev/null; then
             brew install unifdef
             echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
@@ -72,6 +81,17 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: ./unixnu build kernel -D "$GITHUB_WORKSPACE/device"
+
+      - name: Show build failure
+        if: failure()
+        working-directory: src
+        run: |
+          for log in $(ls -t out/planck/logs/*.log 2>/dev/null | head -3); do
+            echo "::group::$log"
+            tail -n 60 "$log"
+            echo "::endgroup::"
+            tail -n 15 "$log" | while IFS= read -r line; do echo "::error file=$log::$line"; done
+          done
 
       - name: Record the kernel
         id: kernel
