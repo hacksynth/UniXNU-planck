@@ -58,7 +58,7 @@ index 1111111..2222222 100644
 +	}
  
  #if DEVELOPMENT || DEBUG
-@@ -8175,4 +8189,353 @@
+@@ -8175,4 +8189,356 @@
   */
 +void planck_diag_heartbeat(uint32_t secs);
 +void
@@ -73,11 +73,14 @@ index 1111111..2222222 100644
 +	extern volatile uint32_t native_legacy_retirement_calls;
 +	extern volatile uint32_t native_aks_opens;
 +	extern volatile uint32_t native_aks_calls;
++	extern volatile uint32_t native_legacy_vsync_count;
++	extern volatile uint32_t planck_xhci_io_count;
 +	extern volatile uint32_t armcpu_smp_running;
 +	extern volatile uint32_t armcpu_smp_requested;
 +	extern volatile uint64_t armcpu_timer_interrupts;
-+	printf("PlanckHB[t=%us]: smp=%u/%u irq=%llu disp(cli=%u swap=%u res=%u/%u xfer=%u/0x%x ret=%u) aks=%u/%u\n",
++	printf("PlanckHB[t=%us]: smp=%u/%u irq=%llu io=%u vsync=%u disp(cli=%u swap=%u res=%u/%u xfer=%u/0x%x ret=%u) aks=%u/%u\n",
 +	    secs, armcpu_smp_running, armcpu_smp_requested, (unsigned long long)armcpu_timer_interrupts,
++	    planck_xhci_io_count, native_legacy_vsync_count,
 +	    native_legacy_client_calls, native_legacy_swap_validation_calls,
 +	    native_legacy_swap_validation_result, native_legacy_swap_validation_reason,
 +	    native_legacy_transfer_calls, (unsigned)native_legacy_transfer_status,
@@ -412,7 +415,7 @@ index 1111111..2222222 100644
  void
  load_init_program(proc_t p)
  {
-@@ -8203,4 +8566,9 @@
+@@ -8203,4 +8569,9 @@
  	if (policy_error) panic("sheng watchdog launch policy failed: %d", policy_error);
  	boot_progress_stage("temporary watchdog launch policy ready");
 +#else

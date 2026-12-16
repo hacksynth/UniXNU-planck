@@ -560,7 +560,11 @@ void native_legacy_frame_observed(unsigned kind, uint64_t count, uint64_t minx, 
 }
 void native_legacy_frame_colors_observed(const uint32_t *, const uint64_t *, uint64_t) {}
 void native_legacy_swap_stage(unsigned) {}
-void native_legacy_vsync_observed(unsigned, unsigned) {}
+void native_legacy_vsync_observed(unsigned kind, unsigned) {
+    if (kind == 1 || kind == 2 || kind == 3) {
+        native_legacy_vsync_count = native_legacy_vsync_count + 1;
+    }
+}
 void vc_progress_set(boolean_t enable, uint32_t vc_delay);
 
 volatile int planck_screen_muted = 0;

@@ -192,6 +192,31 @@ static inline void spin_us(uint32_t usec) {
     }
 }
 
+extern "C" volatile int planck_screen_muted;
+extern "C" volatile uint64_t native_legacy_gop_virtual;
+extern "C" volatile uint32_t native_legacy_gop_width;
+extern "C" volatile uint32_t native_legacy_gop_height;
+extern "C" volatile uint64_t native_legacy_gop_bytes;
+extern "C" volatile uint32_t planck_xhci_io_count;
+
+static void planck_draw_dot(uint32_t argb) {
+    uint64_t v = native_legacy_gop_virtual;
+    uint32_t w = native_legacy_gop_width;
+    uint32_t h = native_legacy_gop_height;
+    uint64_t bytes = native_legacy_gop_bytes;
+    if (!v || w < 64 || h < 64) return;
+    uint32_t stride_px = static_cast<uint32_t>((bytes / h) / 4u);
+    if (stride_px < w) stride_px = w;
+    volatile uint32_t *fb = reinterpret_cast<volatile uint32_t *>(v);
+    for (uint32_t y = 8; y < 24; ++y) {
+        volatile uint32_t *row = fb + static_cast<uint64_t>(y) * stride_px;
+        for (uint32_t x = 8; x < 24; ++x) {
+            row[x] = argb;
+        }
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
 static bool poll_event(XhciState *x, uint32_t want_type, Trb *out, uint32_t timeout_ms) {
     uint64_t deadline = 0;
     clock_interval_to_deadline(timeout_ms, kMillisecondScale, &deadline);
@@ -216,6 +241,8 @@ static bool poll_event(XhciState *x, uint32_t want_type, Trb *out, uint32_t time
             continue;
         }
         if (mach_absolute_time() >= deadline) {
+            planck_screen_muted = 0;
+            planck_draw_dot(0xffff0000u);
             printf("PlanckXhciBlock: poll_event timeout want=%u sts=0x%08x p1=0x%08x deq=%u cyc=%u ectrl=0x%08x\n",
                    want_type, mmio32(x->op, 0x04), mmio32(x->op, 0x400),
                    x->evt_deq, x->evt_cycle, ctrl);
@@ -291,6 +318,8 @@ static bool xhci_bulk(XhciState *x, bool dir_in, uint64_t phys, uint8_t *virt, u
     }
     uint32_t cc = (ev.status >> 24) & 0xffu;
     if (cc != 1 && cc != 13) {
+        planck_screen_muted = 0;
+        planck_draw_dot(0xffff0000u);
         printf("PlanckXhciBlock: bulk %s failed cc=%u rem=%u\n",
                dir_in ? "IN" : "OUT", cc, ev.status & 0xffffffu);
         return false;
@@ -892,22 +921,29 @@ static void planck_bootlog_flusher(void *, wait_result_t) {
     for (;;) {
         IOSleep(1000);
         ++secs;
+        uint32_t alive_col = (secs & 1u) ? 0xff00ff00u : 0xff00ffffu;
+        planck_draw_dot(alive_col);
         if ((secs == 15 || secs == 30 || secs == 50 || secs == 75 || secs == 100 ||
-             secs == 130 || secs == 160 || secs == 190 || secs == 220 || secs == 260 ||
-             (secs >= 300 && (secs % 60) == 0)) &&
+             secs == 130 || secs == 150 || secs == 160 || secs == 170 || secs == 180 ||
+             secs == 190 || secs == 200 || secs == 220 || secs == 240 || secs == 260 ||
+             secs == 280 || (secs >= 300 && (secs % 30) == 0)) &&
             &planck_diag_heartbeat) {
             planck_diag_heartbeat(secs);
         }
         if (g_bootlog_gate && g_bootlog_start_lba &&
             __atomic_load_n(&g_bootlog_len, __ATOMIC_ACQUIRE) > g_bootlog_flushed) {
+            planck_draw_dot(0xffffff00u);
             IOLockLock(g_bootlog_gate);
             bootlog_flush_locked(false);
             IOLockUnlock(g_bootlog_gate);
+            planck_draw_dot(alive_col);
         }
     }
 }
 
 } // namespace
+
+extern "C" volatile uint32_t planck_xhci_io_count = 0;
 
 extern "C" void planck_bootlog_putc(char c, int in_debugger) {
     if (c == '\r' || c == '\0') return;
@@ -1129,6 +1165,7 @@ public:
             done_blks += chunk;
         }
         uint32_t idx = ++io_log_count;
+        planck_xhci_io_count = idx;
         if (idx <= 8 || result != kIOReturnSuccess) {
             printf("PlanckXhciBlock: IO#%u %s lba=%llu cnt=%llu res=0x%x\n",
                    idx, is_read ? "R" : "W",
