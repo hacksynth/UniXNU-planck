@@ -881,9 +881,17 @@ static void bootlog_locate_usb(XhciState *x) {
     bootlog_flush_locked(true);
 }
 
+extern "C" void planck_diag_heartbeat(uint32_t secs) __attribute__((weak_import));
+
 static void planck_bootlog_flusher(void *, wait_result_t) {
+    uint32_t secs = 0;
     for (;;) {
         IOSleep(1000);
+        ++secs;
+        if ((secs == 25 || secs == 45 || secs == 70 || secs == 100 || secs == 140 || secs == 180) &&
+            &planck_diag_heartbeat) {
+            planck_diag_heartbeat(secs);
+        }
         if (g_bootlog_gate && g_bootlog_start_lba &&
             __atomic_load_n(&g_bootlog_len, __ATOMIC_ACQUIRE) > g_bootlog_flushed) {
             IOLockLock(g_bootlog_gate);

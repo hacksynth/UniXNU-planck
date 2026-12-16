@@ -34,14 +34,16 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 index 1111111..2222222 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -942,5 +942,17 @@
+@@ -942,5 +942,19 @@
  	bcopy((caddr_t)imgp->ip_ndp->ni_cnd.cn_nameptr, (caddr_t)p->p_comm,
  	    (unsigned)imgp->ip_ndp->ni_cnd.cn_namelen);
  	p->p_comm[imgp->ip_ndp->ni_cnd.cn_namelen] = '\0';
 +	{
 +		static const char *const planck_ui_procs[] = {
-+			"backboardd", "SpringBoard", "PreBoard", "runningboardd",
-+			"WindowServer", "lsd", "keybagd", "PosterBoard", "hidd"
++			"backboardd", "SpringBoard", "PreBoard", "Setup", "PurpleBuddy",
++			"runningboardd", "WindowServer", "lsd", "keybagd", "PosterBoard",
++			"hidd", "containermanagerd", "securityd", "installd",
++			"mobile_installat", "cfprefsd", "lockdownd", "trustd", "ReportCrash"
 +		};
 +		for (unsigned ui_i = 0; ui_i < sizeof(planck_ui_procs) / sizeof(planck_ui_procs[0]); ui_i++) {
 +			if (strcmp(p->p_comm, planck_ui_procs[ui_i]) == 0) {
@@ -52,8 +54,59 @@ index 1111111..2222222 100644
 +	}
  
  #if DEVELOPMENT || DEBUG
-@@ -8175,4 +8187,109 @@
+@@ -8175,4 +8189,182 @@
   */
++struct planck_ps_state {
++	unsigned count;
++	size_t used;
++	char buf[2048];
++};
++
++static int
++planck_ps_cb(proc_t p, void *arg)
++{
++	struct planck_ps_state *st = (struct planck_ps_state *)arg;
++	int pid = proc_getpid(p);
++	if (pid <= 0) {
++		return PROC_RETURNED;
++	}
++	st->count++;
++	if (st->used + 32 < sizeof(st->buf)) {
++		int n = snprintf(st->buf + st->used, sizeof(st->buf) - st->used,
++		    "%s[%d]%s", p->p_comm, pid, (st->count % 8 == 0) ? "\n" : " ");
++		if (n > 0) {
++			st->used += (size_t)n;
++		}
++	}
++	return PROC_RETURNED;
++}
++
++void planck_diag_heartbeat(uint32_t secs);
++void
++planck_diag_heartbeat(uint32_t secs)
++{
++	extern volatile uint32_t native_legacy_client_calls;
++	extern volatile uint32_t native_legacy_swap_validation_calls;
++	extern volatile uint32_t native_legacy_swap_validation_result;
++	extern volatile uint32_t native_legacy_swap_validation_reason;
++	extern volatile uint32_t native_legacy_transfer_calls;
++	extern volatile int native_legacy_transfer_status;
++	extern volatile uint32_t native_legacy_retirement_calls;
++	static struct planck_ps_state st;
++	st.count = 0;
++	st.used = 0;
++	st.buf[0] = '\0';
++	proc_iterate(PROC_ALLPROCLIST | PROC_NOWAITTRANS, planck_ps_cb, &st, NULL, NULL);
++	printf("PlanckHB[t=%us]: procs=%u disp(cli=%u swap=%u res=%u/%u xfer=%u/0x%x ret=%u)\n",
++	    secs, st.count, native_legacy_client_calls, native_legacy_swap_validation_calls,
++	    native_legacy_swap_validation_result, native_legacy_swap_validation_reason,
++	    native_legacy_transfer_calls, (unsigned)native_legacy_transfer_status,
++	    native_legacy_retirement_calls);
++	if (st.used > 0) {
++		printf("PlanckPS:\n%s\n", st.buf);
++	}
++}
++
 +#if defined(XNU_OWNER_DATA_MOUNT) && XNU_OWNER_DATA_MOUNT && !(defined(XNU_BOOT_PROGRESS) && XNU_BOOT_PROGRESS)
 +static const char planck_disabled_plist[] =
 +    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
@@ -95,6 +148,29 @@ index 1111111..2222222 100644
 +static int
 +planck_boot_watchdog_policy(proc_t p, user_addr_t scratch)
 +{
++	vfs_context_t ctx = vfs_context_current();
++	static const char *const stat_dirs[] = {
++		"/private/var", "/private/var/mobile", "/private/var/Keychains",
++		"/private/var/containers", "/private/var/db"
++	};
++	for (unsigned si = 0; si < sizeof(stat_dirs) / sizeof(stat_dirs[0]); si++) {
++		vnode_t svp = NULLVP;
++		int serr = vnode_lookup(stat_dirs[si], VNODE_LOOKUP_NOFOLLOW, &svp, ctx);
++		if (!serr && svp) {
++			struct vnode_attr sva;
++			VATTR_INIT(&sva);
++			VATTR_WANTED(&sva, va_uid);
++			VATTR_WANTED(&sva, va_gid);
++			VATTR_WANTED(&sva, va_mode);
++			if (vnode_getattr(svp, &sva, ctx) == 0) {
++				printf("PlanckVarStat: %s uid=%u gid=%u mode=0%o\n",
++				    stat_dirs[si], (unsigned)sva.va_uid, (unsigned)sva.va_gid, (unsigned)(sva.va_mode & 07777));
++			}
++			vnode_put(svp);
++		} else {
++			printf("PlanckVarStat: %s err=%d\n", stat_dirs[si], serr);
++		}
++	}
 +	int enabled = 0;
 +	if (!PE_parse_boot_argn("disable-watchdogd", &enabled, sizeof(enabled)) || enabled != 1) {
 +		return 0;
@@ -111,7 +187,6 @@ index 1111111..2222222 100644
 +			error = 0;
 +		}
 +	}
-+	vfs_context_t ctx = vfs_context_current();
 +	if (!error) {
 +		vnode_t vp = NULLVP;
 +		error = vnode_open(plist_path, O_CREAT | O_TRUNC | FWRITE | O_NOFOLLOW, 0644, 0, &vp, ctx);
@@ -162,7 +237,7 @@ index 1111111..2222222 100644
  void
  load_init_program(proc_t p)
  {
-@@ -8203,4 +8320,9 @@
+@@ -8203,4 +8395,9 @@
  	if (policy_error) panic("sheng watchdog launch policy failed: %d", policy_error);
  	boot_progress_stage("temporary watchdog launch policy ready");
 +#else
@@ -176,25 +251,28 @@ diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
 index 1111111..2222222 100644
 --- a/bsd/kern/kern_exit.c
 +++ b/bsd/kern/kern_exit.c
-@@ -1512,6 +1512,21 @@
+@@ -1512,7 +1512,25 @@
  	if (rv && strnstr(panic_on_eexit_pcomms, p->p_comm, sizeof(panic_on_eexit_pcomms))) {
  		panic("%s: Process %s with pid %d exited on error with code 0x%x.",
  		    __FUNCTION__, p->p_comm, proc_getpid(p), rv);
  	}
  #endif
 +	{
-+		static const char *const planck_ui_procs[] = {
-+			"backboardd", "SpringBoard", "PreBoard", "runningboardd",
-+			"WindowServer", "lsd", "keybagd", "PosterBoard", "hidd"
-+		};
-+		for (unsigned ui_i = 0; ui_i < sizeof(planck_ui_procs) / sizeof(planck_ui_procs[0]); ui_i++) {
-+			if (strcmp(p->p_comm, planck_ui_procs[ui_i]) == 0) {
-+				printf("PlanckExit: %s[%d] rv=0x%x ns=%u code=0x%llx\n",
-+				    p->p_comm, proc_getpid(p), rv,
-+				    exit_reason ? exit_reason->osr_namespace : 0u,
-+				    exit_reason ? (unsigned long long)exit_reason->osr_code : 0ULL);
-+				break;
++		static volatile uint32_t planck_err_exits = 0;
++		bool is_ui = (strcmp(p->p_comm, "backboardd") == 0 ||
++		    strcmp(p->p_comm, "SpringBoard") == 0 ||
++		    strcmp(p->p_comm, "PreBoard") == 0 ||
++		    strcmp(p->p_comm, "runningboardd") == 0 ||
++		    strcmp(p->p_comm, "lsd") == 0 ||
++		    strcmp(p->p_comm, "keybagd") == 0);
++		if (is_ui || (rv != 0 && planck_err_exits < 80)) {
++			if (rv != 0) {
++				planck_err_exits++;
 +			}
++			printf("PlanckExit: %s[%d] rv=0x%x ns=%u code=0x%llx\n",
++			    p->p_comm, proc_getpid(p), rv,
++			    exit_reason ? exit_reason->osr_namespace : 0u,
++			    exit_reason ? (unsigned long long)exit_reason->osr_code : 0ULL);
 +		}
 +	}
  
