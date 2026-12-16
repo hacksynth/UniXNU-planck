@@ -923,7 +923,7 @@ static void planck_bootlog_flusher(void *, wait_result_t) {
         planck_hb_last_abs = mach_absolute_time();
         uint32_t alive_col = (secs & 1u) ? 0xff00ff00u : 0xff00ffffu;
         planck_draw_dot(alive_col);
-        if ((secs == 185 || secs == 230) && &planck_proc_dump) {
+        if ((secs == 185 || secs == 230 || secs == 300 || secs == 420) && &planck_proc_dump) {
             thread_t pt = nullptr;
             if (kernel_thread_start(planck_proc_dump_worker, nullptr, &pt) == KERN_SUCCESS) {
                 thread_deallocate(pt);

@@ -66,7 +66,7 @@ index 1111111..2222222 100644
 +	}
  
  #if DEVELOPMENT || DEBUG
-@@ -8175,4 +8197,366 @@
+@@ -8175,4 +8197,368 @@
   */
 +void planck_diag_heartbeat(uint32_t secs);
 +void
@@ -300,6 +300,7 @@ index 1111111..2222222 100644
 +	if (!err) {
 +		struct vnode_attr va;
 +		VATTR_INIT(&va);
++		VATTR_SET(&va, va_data_size, (uint64_t)len);
 +		VATTR_SET(&va, va_mode, 0644);
 +		VATTR_SET(&va, va_uid, uid);
 +		VATTR_SET(&va, va_gid, gid);
@@ -388,6 +389,7 @@ index 1111111..2222222 100644
 +			if (!error) {
 +				struct vnode_attr va;
 +				VATTR_INIT(&va);
++				VATTR_SET(&va, va_data_size, (uint64_t)len);
 +				VATTR_SET(&va, va_mode, 0644);
 +				VATTR_SET(&va, va_uid, 0);
 +				VATTR_SET(&va, va_gid, 0);
