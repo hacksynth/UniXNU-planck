@@ -1,0 +1,80 @@
+diff --git a/ArmCpu.cpp b/ArmCpu.cpp
+index 8e4db55..95a5f1d 100644
+--- a/ArmCpu.cpp
++++ b/ArmCpu.cpp
+@@ -107,7 +107,7 @@ static bool gSleepEnabled = false;                         // platform-sleep=1
+ static bool gSleepHvc = false;                             // the PSCI conduit, from /psci
+ static uint32_t gSleepWakeAfterS = 0;                      // platform-sleep-wake-after=<seconds>; 0 none
+ static const struct armcpu_sleep_board *volatile gSleepBoard = nullptr;
+-static const uint32_t kVirtualTimerPpi = 27;
++static uint32_t kVirtualTimerPpi = 27;
+ static bool psciConduit (bool *hvc);
+ static void armcpuPlatformSleep (boolean_t bootCpu);
+ 
+@@ -156,8 +156,8 @@ public:
+ 
+ OSDefineMetaClassAndStructors (ArmCpu, IOCPU)
+ 
+-// Redistributor ISENABLER0: the kernel's SGI 0 and virtual timer PPI 27.
+-static const uint32_t kSgiPpiEnable = 1U | (1U << 27);
++// Redistributor ISENABLER0: the kernel's SGI 0 and virtual timer PPI (default 27, SDM845/SDM850 19).
++static inline uint32_t sgiPpiEnable (void) { return 1U | (1U << kVirtualTimerPpi); }
+ 
+ static const uint32_t kIpiSpiBase = 1008;   // INTIDs 1008..1015 stand for 'IPI to logical core 0..7'
+ 
+@@ -517,9 +517,15 @@ bool ArmCpu::wakeRedistributor (bool local)
+   write32 (sgi, 0xd00, 0);
+   write32 (sgi, 0x280, 0xffffffff);
+   for (unsigned offset = 0x400; offset < 0x420; offset += 4) {
+-    write32 (sgi, offset, offset == 0x418 ? 0x60808080U : 0x80808080U);
++    uint32_t prio = 0x80808080U;
++    unsigned baseId = (offset - 0x400);
++    if (kVirtualTimerPpi >= baseId && kVirtualTimerPpi < baseId + 4) {
++      unsigned shift = (kVirtualTimerPpi - baseId) * 8;
++      prio = (prio & ~(0xffU << shift)) | (0x60U << shift);
++    }
++    write32 (sgi, offset, prio);
+   }
+-  if (!local) { write32 (sgi, 0x100, kSgiPpiEnable); }
++  if (!local) { write32 (sgi, 0x100, sgiPpiEnable ()); }
+   __asm__ volatile ("dsb sy" ::: "memory");
+   return waitClear (redist, 0, 8);
+ }
+@@ -548,7 +554,7 @@ void ArmCpu::enableGic (void)
+   __asm__ volatile ("msr icc_bpr1_el1, %0" :: "r" (value) : "memory");
+   if (!secondary) { gBootAffinity = affinity & 0xff00ffffffULL; }
+   if (!secondary || !gRemoteGic) {
+-    write32 (redist + 0x10000, 0x100, kSgiPpiEnable);
++    write32 (redist + 0x10000, 0x100, sgiPpiEnable ());
+     write32 (dist, 0, read32 (dist, 0) | 0x12U);
+   }
+   value = 1;
+@@ -573,6 +579,10 @@ void ArmCpu::enableGic (void)
+ 
+ bool ArmCpu::start (IOService *provider)
+ {
++  unsigned timerIntid = 27;
++  if (PE_parse_boot_argn ("armcpu-timer-intid", &timerIntid, sizeof (timerIntid)) && timerIntid >= 16 && timerIntid < 32) {
++    kVirtualTimerPpi = timerIntid;
++  }
+   unsigned skip = 0;
+   PE_parse_boot_argn ("armcpu-skip-gic", &skip, sizeof (skip));
+   skipGic = skip != 0;
+@@ -864,7 +874,7 @@ void ArmCpu::interrupt (void)
+     // Only an interrupt that never stops coming (a level line nobody clears) is a fault: a million in one drain.
+     ++drained;
+     if(diagnosePower && drained>1000000)panic("ArmCpu: IRQ drain exceeds 1000000 id=%llx timer=%llu IPI=%llu",id,armcpu_timer_interrupts,armcpu_ipi_interrupts);
+-    if ((id & 0xffffff) == 27) {
++    if ((id & 0xffffff) == kVirtualTimerPpi) {
+       armcpu_timer_interrupts = armcpu_timer_interrupts + 1;
+       armcpu_core_timer[logicalId & 7] = armcpu_core_timer[logicalId & 7] + 1;
+       timerTaken (core, core.wakeOpen != 0);
+@@ -1012,7 +1022,7 @@ extern "C" void armcpu_sgi_selfprobe (uint64_t *out)
+   if ((mpidr & 0xff) < 16) {
+     const uint64_t base = ((mpidr & 0xff00000000ULL) << 16) | ((mpidr & 0xff0000) << 16) | ((mpidr & 0xff00) << 8) | (1ULL << (mpidr & 0xff));
+     for (uint64_t intid = 0; intid < 16; intid++) {
+-      if (!(kSgiPpiEnable & (1U << intid))) { continue; }
++      if (!(sgiPpiEnable () & (1U << intid))) { continue; }
+       const uint64_t sgi = base | (intid << 24);
+       uint64_t h = 1023, ta, tb;
+       __asm__ volatile ("dsb ishst\n\tisb\n\tmrs %0, cntvct_el0\n\tisb" : "=r" (ta) :: "memory");
