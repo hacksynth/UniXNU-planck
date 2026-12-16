@@ -1,8 +1,22 @@
 diff --git a/ArmCpu.cpp b/ArmCpu.cpp
-index 8e4db55..b339dd3 100644
+index 8e4db55..bfb70c2 100644
 --- a/ArmCpu.cpp
 +++ b/ArmCpu.cpp
-@@ -107,7 +107,7 @@ static bool gSleepEnabled = false;                         // platform-sleep=1
+@@ -13,6 +13,13 @@
+ // Exact private entry from Darwin 23 arm/rtclock.h. Its full data header is
+ // not exported to IOKit; the IRQ path calls the real kernel implementation.
+ extern "C" void rtclock_intr (unsigned int);
++extern "C" void planck_draw_dot_at (uint32_t x0, uint32_t argb) __attribute__((weak_import));
++extern "C" volatile uint64_t planck_hb_last_abs __attribute__((weak_import));
++extern "C" volatile uint32_t planck_hb_secs __attribute__((weak_import));
++extern "C" volatile uint32_t planck_hb_in_gate __attribute__((weak_import));
++extern "C" volatile uint32_t planck_gate_phase __attribute__((weak_import));
++extern "C" volatile int planck_screen_muted __attribute__((weak_import));
++extern "C" volatile uint32_t planck_xhci_io_count __attribute__((weak_import));
+ // Kernel-internal entries used for secondary CPU startup (Darwin 23 osfmk).
+ extern "C" vm_offset_t ml_static_vtop (vm_offset_t);
+ extern "C" char LowResetVectorBase[], LowResetVectorEnd[], ResetHandlerData[], const_boot_args[];
+@@ -107,7 +114,7 @@ static bool gSleepEnabled = false;                         // platform-sleep=1
  static bool gSleepHvc = false;                             // the PSCI conduit, from /psci
  static uint32_t gSleepWakeAfterS = 0;                      // platform-sleep-wake-after=<seconds>; 0 none
  static const struct armcpu_sleep_board *volatile gSleepBoard = nullptr;
@@ -11,7 +25,7 @@ index 8e4db55..b339dd3 100644
  static bool psciConduit (bool *hvc);
  static void armcpuPlatformSleep (boolean_t bootCpu);
  
-@@ -156,8 +156,8 @@ public:
+@@ -156,8 +163,8 @@ public:
  
  OSDefineMetaClassAndStructors (ArmCpu, IOCPU)
  
@@ -22,7 +36,7 @@ index 8e4db55..b339dd3 100644
  
  static const uint32_t kIpiSpiBase = 1008;   // INTIDs 1008..1015 stand for 'IPI to logical core 0..7'
  
-@@ -517,9 +517,15 @@ bool ArmCpu::wakeRedistributor (bool local)
+@@ -517,9 +524,15 @@ bool ArmCpu::wakeRedistributor (bool local)
    write32 (sgi, 0xd00, 0);
    write32 (sgi, 0x280, 0xffffffff);
    for (unsigned offset = 0x400; offset < 0x420; offset += 4) {
@@ -40,7 +54,7 @@ index 8e4db55..b339dd3 100644
    __asm__ volatile ("dsb sy" ::: "memory");
    return waitClear (redist, 0, 8);
  }
-@@ -548,7 +554,7 @@ void ArmCpu::enableGic (void)
+@@ -548,7 +561,7 @@ void ArmCpu::enableGic (void)
    __asm__ volatile ("msr icc_bpr1_el1, %0" :: "r" (value) : "memory");
    if (!secondary) { gBootAffinity = affinity & 0xff00ffffffULL; }
    if (!secondary || !gRemoteGic) {
@@ -49,7 +63,7 @@ index 8e4db55..b339dd3 100644
      write32 (dist, 0, read32 (dist, 0) | 0x12U);
    }
    value = 1;
-@@ -573,6 +579,10 @@ void ArmCpu::enableGic (void)
+@@ -573,6 +586,10 @@ void ArmCpu::enableGic (void)
  
  bool ArmCpu::start (IOService *provider)
  {
@@ -60,7 +74,7 @@ index 8e4db55..b339dd3 100644
    unsigned skip = 0;
    PE_parse_boot_argn ("armcpu-skip-gic", &skip, sizeof (skip));
    skipGic = skip != 0;
-@@ -864,7 +874,7 @@ void ArmCpu::interrupt (void)
+@@ -864,11 +881,37 @@ void ArmCpu::interrupt (void)
      // Only an interrupt that never stops coming (a level line nobody clears) is a fault: a million in one drain.
      ++drained;
      if(diagnosePower && drained>1000000)panic("ArmCpu: IRQ drain exceeds 1000000 id=%llx timer=%llu IPI=%llu",id,armcpu_timer_interrupts,armcpu_ipi_interrupts);
@@ -69,7 +83,37 @@ index 8e4db55..b339dd3 100644
        armcpu_timer_interrupts = armcpu_timer_interrupts + 1;
        armcpu_core_timer[logicalId & 7] = armcpu_core_timer[logicalId & 7] + 1;
        timerTaken (core, core.wakeOpen != 0);
-@@ -1012,7 +1022,7 @@ extern "C" void armcpu_sgi_selfprobe (uint64_t *out)
+       wokenBy (core, 0);
++      if ((armcpu_timer_interrupts & 63ULL) == 0 && &planck_draw_dot_at) {
++        planck_draw_dot_at (48, ((armcpu_timer_interrupts >> 6) & 1ULL) ? 0xffffffffu : 0xff0040ffu);
++      }
++      if (&planck_hb_last_abs && gCounterHz != 0) {
++        uint64_t last_hb = planck_hb_last_abs;
++        if (last_hb != 0) {
++          uint64_t now_t = counter ();
++          if (now_t > last_hb && (now_t - last_hb) > gCounterHz * 12ULL) {
++            static volatile uint32_t wdog_tripped = 0;
++            if (__atomic_exchange_n (&wdog_tripped, 1, __ATOMIC_ACQ_REL) == 0) {
++              if (&planck_screen_muted) { planck_screen_muted = 0; }
++              if (&planck_draw_dot_at) { planck_draw_dot_at (68, 0xff00ffffu); }
++              panic ("PlanckIrqWdog: flusher stalled >12s! cpu=%u secs=%u in_gate=%u gate=%u io=%u irq=%llu ipi=%llu/%llu drained=%u",
++                     logicalId,
++                     &planck_hb_secs ? planck_hb_secs : 0u,
++                     &planck_hb_in_gate ? planck_hb_in_gate : 0u,
++                     &planck_gate_phase ? planck_gate_phase : 0u,
++                     &planck_xhci_io_count ? planck_xhci_io_count : 0u,
++                     (unsigned long long)armcpu_timer_interrupts,
++                     (unsigned long long)armcpu_ipi_sent,
++                     (unsigned long long)armcpu_ipi_interrupts,
++                     drained);
++            }
++          }
++        }
++      }
+       armcpu_irq_phase=2;
+       rtclock_intr (0);
+       armcpu_irq_phase=3;
+@@ -1012,7 +1055,7 @@ extern "C" void armcpu_sgi_selfprobe (uint64_t *out)
    if ((mpidr & 0xff) < 16) {
      const uint64_t base = ((mpidr & 0xff00000000ULL) << 16) | ((mpidr & 0xff0000) << 16) | ((mpidr & 0xff00) << 8) | (1ULL << (mpidr & 0xff));
      for (uint64_t intid = 0; intid < 16; intid++) {
@@ -78,7 +122,7 @@ index 8e4db55..b339dd3 100644
        const uint64_t sgi = base | (intid << 24);
        uint64_t h = 1023, ta, tb;
        __asm__ volatile ("dsb ishst\n\tisb\n\tmrs %0, cntvct_el0\n\tisb" : "=r" (ta) :: "memory");
-@@ -1234,6 +1244,10 @@ void ArmCpu::enableCPUTimeBase (bool enabled)
+@@ -1234,6 +1277,10 @@ void ArmCpu::enableCPUTimeBase (bool enabled)
  void ArmCpu::quiesceCPU (void)
  {
    armcpu_quiesce_calls=armcpu_quiesce_calls+1;
@@ -89,7 +133,7 @@ index 8e4db55..b339dd3 100644
    // System sleep: XNU's cpu_sleep (no USE_APPLEARMSMP on this kernel) only calls this, and a return is a "zombie processor" panic.
    // ml_arm_sleep takes the core to the platform hook above; the boot core comes back through arm_init_cpu, never here.
    if (gSleepEnabled && ml_is_quiescing ()) {
-@@ -1251,6 +1265,10 @@ void ArmCpu::quiesceCPU (void)
+@@ -1251,6 +1298,10 @@ void ArmCpu::quiesceCPU (void)
  void ArmCpu::haltCPU (void)
  {
    armcpu_halt_calls=armcpu_halt_calls+1;

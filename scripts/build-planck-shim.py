@@ -198,24 +198,11 @@ extern "C" volatile uint32_t native_legacy_gop_width;
 extern "C" volatile uint32_t native_legacy_gop_height;
 extern "C" volatile uint64_t native_legacy_gop_bytes;
 extern "C" volatile uint32_t planck_xhci_io_count;
-
-static void planck_draw_dot_at(uint32_t x0, uint32_t argb) {
-    uint64_t v = native_legacy_gop_virtual;
-    uint32_t w = native_legacy_gop_width;
-    uint32_t h = native_legacy_gop_height;
-    uint64_t bytes = native_legacy_gop_bytes;
-    if (!v || w < x0 + 24 || h < 64) return;
-    uint32_t stride_px = static_cast<uint32_t>((bytes / h) / 4u);
-    if (stride_px < w) stride_px = w;
-    volatile uint32_t *fb = reinterpret_cast<volatile uint32_t *>(v);
-    for (uint32_t y = 8; y < 24; ++y) {
-        volatile uint32_t *row = fb + static_cast<uint64_t>(y) * stride_px;
-        for (uint32_t x = x0; x < x0 + 16; ++x) {
-            row[x] = argb;
-        }
-    }
-    __asm__ volatile("dsb sy" ::: "memory");
-}
+extern "C" volatile uint64_t planck_hb_last_abs;
+extern "C" volatile uint32_t planck_hb_secs;
+extern "C" volatile uint32_t planck_hb_in_gate;
+extern "C" volatile uint32_t planck_gate_phase;
+extern "C" void planck_draw_dot_at(uint32_t x0, uint32_t argb);
 
 static inline void planck_draw_dot(uint32_t argb) { planck_draw_dot_at(8, argb); }
 static inline void planck_draw_dot2(uint32_t argb) { planck_draw_dot_at(28, argb); }
@@ -923,9 +910,12 @@ extern "C" void planck_diag_heartbeat(uint32_t secs) __attribute__((weak_import)
 
 static void planck_bootlog_flusher(void *, wait_result_t) {
     uint32_t secs = 0;
+    planck_hb_last_abs = mach_absolute_time();
     for (;;) {
         IOSleep(1000);
         ++secs;
+        planck_hb_secs = secs;
+        planck_hb_last_abs = mach_absolute_time();
         uint32_t alive_col = (secs & 1u) ? 0xff00ff00u : 0xff00ffffu;
         planck_draw_dot(alive_col);
         if ((secs == 15 || secs == 30 || secs == 50 || secs == 75 || secs == 100 ||
@@ -937,12 +927,17 @@ static void planck_bootlog_flusher(void *, wait_result_t) {
         }
         if (g_bootlog_gate && g_bootlog_start_lba &&
             __atomic_load_n(&g_bootlog_len, __ATOMIC_ACQUIRE) > g_bootlog_flushed) {
+            planck_hb_in_gate = 1;
             planck_draw_dot(0xffffff00u);
             IOLockLock(g_bootlog_gate);
+            planck_gate_phase = 3;
             planck_draw_dot2(0xff80c0ffu);
             bootlog_flush_locked(false);
+            planck_gate_phase = 0;
             planck_draw_dot2(0xff000080u);
             IOLockUnlock(g_bootlog_gate);
+            planck_hb_in_gate = 0;
+            planck_hb_last_abs = mach_absolute_time();
             planck_draw_dot(alive_col);
         }
     }
@@ -951,6 +946,28 @@ static void planck_bootlog_flusher(void *, wait_result_t) {
 } // namespace
 
 extern "C" volatile uint32_t planck_xhci_io_count = 0;
+extern "C" volatile uint64_t planck_hb_last_abs = 0;
+extern "C" volatile uint32_t planck_hb_secs = 0;
+extern "C" volatile uint32_t planck_hb_in_gate = 0;
+extern "C" volatile uint32_t planck_gate_phase = 0;
+
+extern "C" void planck_draw_dot_at(uint32_t x0, uint32_t argb) {
+    uint64_t v = native_legacy_gop_virtual;
+    uint32_t w = native_legacy_gop_width;
+    uint32_t h = native_legacy_gop_height;
+    uint64_t bytes = native_legacy_gop_bytes;
+    if (!v || w < x0 + 24 || h < 64) return;
+    uint32_t stride_px = static_cast<uint32_t>((bytes / h) / 4u);
+    if (stride_px < w) stride_px = w;
+    volatile uint32_t *fb = reinterpret_cast<volatile uint32_t *>(v);
+    for (uint32_t y = 8; y < 24; ++y) {
+        volatile uint32_t *row = fb + static_cast<uint64_t>(y) * stride_px;
+        for (uint32_t x = x0; x < x0 + 16; ++x) {
+            row[x] = argb;
+        }
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+}
 
 extern "C" void planck_bootlog_putc(char c, int in_debugger) {
     if (c == '\r' || c == '\0') return;
@@ -1114,9 +1131,11 @@ public:
     IOReturn doSynchronizeCache() override {
         if (!xhci || !xhci->ready) return kIOReturnNotReady;
         IOLockLock(gate);
+        planck_gate_phase = 2;
         planck_draw_dot2(0xffff00ffu);
         uint8_t cdb[10] = {0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0};
         bot_scsi_direct(xhci, cdb, 10, 0, false);
+        planck_gate_phase = 0;
         planck_draw_dot2(0xff000080u);
         IOLockUnlock(gate);
         return kIOReturnSuccess;
@@ -1166,10 +1185,12 @@ public:
                     }
                 }
                 IOLockLock(gate);
+                planck_gate_phase = 1;
                 planck_draw_dot2(0xffc000ffu);
                 if (!is_read) memcpy(dbuf, bounce, bytes);
                 result = transferBlocks(block + done_blks, chunk, is_read);
                 if (is_read && result == kIOReturnSuccess) memcpy(bounce, dbuf, bytes);
+                planck_gate_phase = 0;
                 planck_draw_dot2(0xff000080u);
                 IOLockUnlock(gate);
                 if (result != kIOReturnSuccess) break;

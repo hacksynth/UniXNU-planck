@@ -38,27 +38,35 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 index 1111111..2222222 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -942,5 +942,19 @@
+@@ -942,5 +942,27 @@
  	bcopy((caddr_t)imgp->ip_ndp->ni_cnd.cn_nameptr, (caddr_t)p->p_comm,
  	    (unsigned)imgp->ip_ndp->ni_cnd.cn_namelen);
  	p->p_comm[imgp->ip_ndp->ni_cnd.cn_namelen] = '\0';
 +	{
++		extern volatile uint32_t native_legacy_client_calls;
++		static volatile uint32_t planck_late_execs = 0;
 +		static const char *const planck_ui_procs[] = {
 +			"backboardd", "SpringBoard", "PreBoard", "Setup", "PurpleBuddy",
 +			"runningboardd", "WindowServer", "lsd", "keybagd", "PosterBoard",
 +			"hidd", "containermanagerd", "securityd", "installd",
 +			"mobile_installat", "cfprefsd", "lockdownd", "trustd", "ReportCrash"
 +		};
++		int matched_ui = 0;
 +		for (unsigned ui_i = 0; ui_i < sizeof(planck_ui_procs) / sizeof(planck_ui_procs[0]); ui_i++) {
 +			if (strcmp(p->p_comm, planck_ui_procs[ui_i]) == 0) {
 +				printf("PlanckExec: %s[%d]\n", p->p_comm, proc_getpid(p));
++				matched_ui = 1;
 +				break;
 +			}
++		}
++		if (!matched_ui && native_legacy_client_calls >= 1 && planck_late_execs < 160) {
++			planck_late_execs++;
++			printf("PlanckExec+: %s[%d]\n", p->p_comm, proc_getpid(p));
 +		}
 +	}
  
  #if DEVELOPMENT || DEBUG
-@@ -8175,4 +8189,356 @@
+@@ -8175,4 +8197,359 @@
   */
 +void planck_diag_heartbeat(uint32_t secs);
 +void
@@ -78,8 +86,11 @@ index 1111111..2222222 100644
 +	extern volatile uint32_t armcpu_smp_running;
 +	extern volatile uint32_t armcpu_smp_requested;
 +	extern volatile uint64_t armcpu_timer_interrupts;
-+	printf("PlanckHB[t=%us]: smp=%u/%u irq=%llu io=%u vsync=%u disp(cli=%u swap=%u res=%u/%u xfer=%u/0x%x ret=%u) aks=%u/%u\n",
++	extern volatile uint64_t armcpu_ipi_sent;
++	extern volatile uint64_t armcpu_ipi_interrupts;
++	printf("PlanckHB[t=%us]: smp=%u/%u irq=%llu ipi=%llu/%llu io=%u vsync=%u disp(cli=%u swap=%u res=%u/%u xfer=%u/0x%x ret=%u) aks=%u/%u\n",
 +	    secs, armcpu_smp_running, armcpu_smp_requested, (unsigned long long)armcpu_timer_interrupts,
++	    (unsigned long long)armcpu_ipi_sent, (unsigned long long)armcpu_ipi_interrupts,
 +	    planck_xhci_io_count, native_legacy_vsync_count,
 +	    native_legacy_client_calls, native_legacy_swap_validation_calls,
 +	    native_legacy_swap_validation_result, native_legacy_swap_validation_reason,
@@ -469,3 +480,73 @@ index 1111111..2222222 100644
  
  //  PE_initialize_console(0, kPEEnableScreen);
  #endif
+@@ -982,18 +983,26 @@
+ #endif // defined(__arm64__)
+ }
+ 
++extern "C" {
++extern volatile int planck_screen_muted;
++void planck_draw_dot_at(uint32_t x0, uint32_t argb);
++}
++
+ int
+ PEHaltRestartInternal(unsigned int type, uint32_t details)
+ {
+ 	IOPMrootDomain    *pmRootDomain;
+ 	AbsoluteTime      deadline;
+ 	thread_call_t     shutdown_hang;
+ 	IORegistryEntry   *node;
+ 	OSData            *data;
+ 	uint32_t          timeout = kShutdownTimeout;
+ 	static boolean_t  panic_begin_called = FALSE;
+ 
+ 	if (type == kPEHaltCPU || type == kPERestartCPU || type == kPEUPSDelayHaltCPU) {
++		planck_screen_muted = 0;
++		planck_draw_dot_at(68, 0xffff00ffu);
++		printf("PlanckTRAP: PEHaltRestartInternal type=%u details=0x%x\n", type, details);
+ 		/* If we're in the panic path, the locks and memory allocations required below
+ 		 *  could fail. So just try to reboot instead of risking a nested panic.
+ 		 */
+diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
+index 1111111..2222222 100644
+--- a/osfmk/kern/debug.c
++++ b/osfmk/kern/debug.c
+@@ -701,5 +701,10 @@
+ {
+ 	kern_return_t ret;
+ 
++	extern volatile int planck_screen_muted;
++	extern void planck_draw_dot_at(uint32_t x0, uint32_t argb);
++	planck_screen_muted = 0;
++	planck_draw_dot_at(68, 0xffff0000u);
++
+ #if defined(__arm64__) && (DEVELOPMENT || DEBUG)
+ 	if (!PE_arm_debug_and_trace_initialized()) {
+diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
+index 1111111..2222222 100644
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -312,6 +312,11 @@
+ void
+ cpu_sleep(void)
+ {
++	extern volatile int planck_screen_muted;
++	extern void planck_draw_dot_at(uint32_t x0, uint32_t argb);
++	planck_screen_muted = 0;
++	planck_draw_dot_at(68, 0xffff8000u);
++	printf("PlanckTRAP: cpu_sleep() entered!\n");
+ 	cpu_data_t     *cpu_data_ptr = getCpuDatap();
+ 
+ 	cpu_data_ptr->cpu_active_thread = current_thread();
+@@ -1025,6 +1030,11 @@
+ void
+ ml_arm_sleep(void)
+ {
++	extern volatile int planck_screen_muted;
++	extern void planck_draw_dot_at(uint32_t x0, uint32_t argb);
++	planck_screen_muted = 0;
++	planck_draw_dot_at(68, 0xffff8000u);
++	printf("PlanckTRAP: ml_arm_sleep() entered!\n");
+ 	cpu_data_t              *cpu_data_ptr = getCpuDatap();
+ 
+ 	if (cpu_data_ptr == &BootCpuData) {
