@@ -455,3 +455,17 @@ index 1111111..2222222 100644
 +	}
  
  	/*
+diff --git a/iokit/Kernel/IOPlatformExpert.cpp b/iokit/Kernel/IOPlatformExpert.cpp
+index 1111111..2222222 100644
+--- a/iokit/Kernel/IOPlatformExpert.cpp
++++ b/iokit/Kernel/IOPlatformExpert.cpp
+@@ -384,7 +384,8 @@
+ #else
+ //  PE_initialize_console(0, kPEDisableScreen);
+ 
+-	IOCPUSleepKernel();
++	printf("PlanckSleep: IOPlatformExpert::sleepKernel() blocked (no hardware sleep/wake)!\n");
++	return;
+ 
+ //  PE_initialize_console(0, kPEEnableScreen);
+ #endif

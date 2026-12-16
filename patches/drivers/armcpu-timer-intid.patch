@@ -1,5 +1,5 @@
 diff --git a/ArmCpu.cpp b/ArmCpu.cpp
-index 8e4db55..95a5f1d 100644
+index 8e4db55..b339dd3 100644
 --- a/ArmCpu.cpp
 +++ b/ArmCpu.cpp
 @@ -107,7 +107,7 @@ static bool gSleepEnabled = false;                         // platform-sleep=1
@@ -78,3 +78,25 @@ index 8e4db55..95a5f1d 100644
        const uint64_t sgi = base | (intid << 24);
        uint64_t h = 1023, ta, tb;
        __asm__ volatile ("dsb ishst\n\tisb\n\tmrs %0, cntvct_el0\n\tisb" : "=r" (ta) :: "memory");
+@@ -1234,6 +1244,10 @@ void ArmCpu::enableCPUTimeBase (bool enabled)
+ void ArmCpu::quiesceCPU (void)
+ {
+   armcpu_quiesce_calls=armcpu_quiesce_calls+1;
++  if (!gSleepEnabled && logicalId == 0) {
++    printf("PlanckSleep: ArmCpu::quiesceCPU(cpu0) blocked!\n");
++    return;
++  }
+   // System sleep: XNU's cpu_sleep (no USE_APPLEARMSMP on this kernel) only calls this, and a return is a "zombie processor" panic.
+   // ml_arm_sleep takes the core to the platform hook above; the boot core comes back through arm_init_cpu, never here.
+   if (gSleepEnabled && ml_is_quiescing ()) {
+@@ -1251,6 +1265,10 @@ void ArmCpu::quiesceCPU (void)
+ void ArmCpu::haltCPU (void)
+ {
+   armcpu_halt_calls=armcpu_halt_calls+1;
++  if (logicalId == 0) {
++    printf("PlanckSleep: ArmCpu::haltCPU(cpu0) blocked!\n");
++    return;
++  }
+   setCPUState (kIOCPUStateStopped);
+ }
+ 
