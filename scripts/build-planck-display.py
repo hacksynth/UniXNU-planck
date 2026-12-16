@@ -232,6 +232,178 @@ bindings['_native_legacy_vsync_notify'] = 0xfffffff005796720
 require(read(0xfffffff00579ebb8, 16) == bytes.fromhex('ff0302d1fd7b07a9fdc30191a0031ff8'), 'setDisplayRefreshProperties mismatch')
 bindings['_native_legacy_set_refresh_properties'] = 0xfffffff00579ebb8
 
+# Generate OriginalPMGRABI.h, GuardedPMGRSlots.inc, and PlanckPlatformPower.cpp (ApplePMGR + ApplePMGRNub stub for AMFI)
+pmgr_hdr = '''// Generated exact ApplePMGR storage/slot ABI for 21H461.
+#pragma once
+#include <IOKit/IOPMGR.h>
+class ApplePMGR : public IOPMGR {
+ OSDeclareAbstractStructors(ApplePMGR)
+ unsigned char originalPrivate[0x4b8a8-sizeof(IOPMGR)];
+public:
+'''
+pmgr_guards = ''
+for i in range(177, 340):
+    if i == 320:
+        pmgr_hdr += ' virtual uint32_t readAon();\n'
+    elif i == 321:
+        pmgr_hdr += ' virtual void writeAon(uint64_t);\n'
+    else:
+        pmgr_hdr += f' virtual void opaque{i}() = 0;\n'
+        pmgr_guards += f' void opaque{i}() override {{ planck_pmgr_unavailable({i}); }}\n'
+pmgr_hdr += '};\nstatic_assert(sizeof(ApplePMGR)==0x4b8a8,"Original ApplePMGR storage");\n'
+(OUT / 'OriginalPMGRABI.h').write_text(pmgr_hdr)
+(OUT / 'GuardedPMGRSlots.inc').write_text(pmgr_guards)
+
+pmgr_cpp = OUT / 'PlanckPlatformPower.cpp'
+pmgr_cpp.write_text(r'''// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Minimal ApplePMGR + ApplePMGRNub publication for 21H461 AMFI (no clocks/sleep/reset).
+#include "OriginalPMGRABI.h"
+#include <IOKit/IOLib.h>
+#include <IOKit/IOPlatformExpert.h>
+#include <libkern/c++/OSSymbol.h>
+#include <mach/kmod.h>
+
+extern "C" {
+extern kmod_info_t g_kernel_kmod_info;
+kern_return_t OSKextLoadKextWithIdentifier(const char *);
+void planck_pmgr_static_init(void) __asm__("__GLOBAL__sub_I_PlanckPlatformPower.cpp");
+IOService *planck_original_pmgr_nub_create(IORegistryEntry *, ApplePMGR *);
+uint32_t planck_original_pmgr_nub_read(IOService *);
+void planck_original_pmgr_nub_write(IOService *, uint64_t);
+}
+
+__attribute__((noreturn)) static void planck_pmgr_unavailable(unsigned slot) {
+    panic("PlanckPlatformPower: unimplemented ApplePMGR slot %u", slot);
+}
+
+class PlanckPlatformPower : public ApplePMGR {
+    OSDeclareDefaultStructors(PlanckPlatformPower)
+public:
+    void enableCPUCore(unsigned, uint64_t) override { planck_pmgr_unavailable(168); }
+    void enableCPUCore(unsigned) override { planck_pmgr_unavailable(169); }
+    void disableCPUCore(unsigned) override { planck_pmgr_unavailable(170); }
+    void enableCPUCluster(unsigned) override { planck_pmgr_unavailable(171); }
+    void disableCPUCluster(unsigned) override { planck_pmgr_unavailable(172); }
+    void initCPUIdle(ml_processor_info_t *) override { planck_pmgr_unavailable(173); }
+    void enterCPUIdle(UInt64 *) override { planck_pmgr_unavailable(174); }
+    void exitCPUIdle(UInt64 *) override { planck_pmgr_unavailable(175); }
+    void updateCPUIdle(UInt64 *) override { planck_pmgr_unavailable(176); }
+#include "GuardedPMGRSlots.inc"
+};
+OSDefineMetaClassWithInit(PlanckPlatformPower, ApplePMGR, )
+OSMetaClassConstructorInit(PlanckPlatformPower, ApplePMGR, )
+OSDefineBasicStructors(PlanckPlatformPower, ApplePMGR)
+void *PlanckPlatformPower::operator new(size_t size) { return OSObject::operator new(size); }
+void PlanckPlatformPower::operator delete(void *memory, size_t size) { OSObject::operator delete(memory, size); }
+static_assert(sizeof(PlanckPlatformPower) == 0x4b8a8, "Exact ApplePMGR storage");
+
+static const OSMetaClass *pmgr_lookup(const char *text) {
+    const OSSymbol *name = OSSymbol::withCString(text);
+    const OSMetaClass *meta = name ? OSMetaClass::getMetaClassWithName(name) : nullptr;
+    OSSafeReleaseNULL(name);
+    return meta;
+}
+
+extern "C" void planck_pmgr_probe(void) {
+    static bool ran = false;
+    if (ran) return;
+    ran = true;
+    kern_return_t rc = OSKextLoadKextWithIdentifier("com.apple.driver.ApplePMGR");
+    if (rc) { printf("PlanckPMGR: load ApplePMGR failed 0x%x\n", (unsigned)rc); return; }
+    const OSMetaClass *parent = pmgr_lookup("ApplePMGR");
+    const OSMetaClass *nubMeta = pmgr_lookup("ApplePMGRNub");
+    if (!parent || parent != &ApplePMGR::gMetaClass || parent->getClassSize() != 0x4b8a8 ||
+        !nubMeta || nubMeta->getClassSize() != 0x740) {
+        printf("PlanckPMGR: meta mismatch parent=%p nub=%p\n", parent, nubMeta);
+        return;
+    }
+    void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
+    if (!handle) { printf("PlanckPMGR: preModLoad failed\n"); return; }
+    planck_pmgr_static_init();
+    rc = OSMetaClass::postModLoad(handle);
+    if (rc) { printf("PlanckPMGR: postModLoad failed 0x%x\n", (unsigned)rc); return; }
+    PlanckPlatformPower *provider = new PlanckPlatformPower;
+    IORegistryEntry *desc = new IORegistryEntry;
+    IOService *nub = nullptr;
+    IOService *platform = IOService::getPlatform();
+    if (provider && desc && platform && provider->init() && desc->init()) {
+        desc->setName("planck-platform-power");
+        nub = planck_original_pmgr_nub_create(desc, provider);
+        if (nub && nub->getMetaClass() == nubMeta && provider->metaCast("ApplePMGR")) {
+            if (provider->attach(platform) && provider->start(platform)) {
+                if (nub->attach(provider) && nub->start(provider)) {
+                    provider->registerService(kIOServiceSynchronous);
+                    nub->registerService(kIOServiceSynchronous);
+                    OSSafeReleaseNULL(desc);
+                    printf("PlanckPMGR: ApplePMGR + ApplePMGRNub published!\n");
+                    return;
+                }
+                nub->detach(provider);
+                provider->stop(platform);
+            }
+            provider->detach(platform);
+        }
+    }
+    OSSafeReleaseNULL(nub);
+    OSSafeReleaseNULL(desc);
+    OSSafeReleaseNULL(provider);
+    printf("PlanckPMGR: failed to publish ApplePMGRNub\n");
+}
+''')
+
+r_pmgr = json.loads((ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json').read_text().strip().rstrip(','))
+pmgr_cmd, pmgr_args, pi = [], r_pmgr['arguments'], 0
+pmgr_obj = OUT / 'PlanckPlatformPower.o'
+while pi < len(pmgr_args):
+    v = pmgr_args[pi]
+    if v == r_pmgr['file']:
+        pmgr_cmd.append(str(pmgr_cpp))
+    elif v == '-o':
+        pmgr_cmd += ['-o', str(pmgr_obj)]
+        pi += 1
+    elif v == '-Xclang' and pi + 1 < len(pmgr_args) and pmgr_args[pi + 1].startswith('-W'):
+        pi += 1
+    elif not v.startswith('-W'):
+        pmgr_cmd.append(v)
+    pi += 1
+pmgr_cmd += ['-Wall', '-Wextra', '-Wno-unused-parameter', '-Wno-unnecessary-virtual-specifier',
+             '-Wno-c99-designator', '-Wno-reorder-init-list', '-Wno-deprecated-enum-enum-conversion',
+             '-mgeneral-regs-only', '-I', str(OUT), '-I', str(ROOT / '.cache/xnu-work/osfmk')]
+run(pmgr_cmd, cwd=r_pmgr['directory'])
+
+pmgr_raw = pmgr_obj.read_bytes()
+pmgr_img = macho(pmgr_raw)
+pmgr_st = next(p for c, p, _ in pmgr_img['commands'] if c == 2)
+psy, pcount, pstrings, _ = struct.unpack_from('<4I', pmgr_raw, pmgr_st + 8)
+psymbols = []
+for idx in range(pcount):
+    ix, kind, section, _, va = struct.unpack_from('<IBBHQ', pmgr_raw, psy + idx * 16)
+    psymbols.append((pmgr_raw[pstrings + ix:pmgr_raw.index(b'\0', pstrings + ix)].decode(), va, kind))
+pvtable = next(va for name, va, _ in psymbols if name == '__ZTV19PlanckPlatformPower')
+prelocs = {}
+for seg in pmgr_img['segments']:
+    for sec in seg['sections']:
+        if sec['va'] <= pvtable < sec['va'] + sec['size']:
+            ro, rc_cnt = struct.unpack_from('<2I', pmgr_raw, sec['command_offset'] + 56)
+            for idx in range(rc_cnt):
+                off, bits = struct.unpack_from('<2I', pmgr_raw, ro + idx * 8)
+                if bits >> 27 & 1 and bits >> 28 == 0 and bits >> 25 & 3 == 3:
+                    prelocs[sec['va'] + off] = psymbols[bits & 0xffffff][0]
+pentries = [prelocs.get(pvtable + 16 + idx * 8) for idx in range(340)]
+require(all(pentries) and pvtable + 16 + 340 * 8 not in prelocs, 'Exact 340-entry PlanckPlatformPower vtable')
+bindings.update({
+    '__ZN9ApplePMGRC2EPK11OSMetaClass': 0xfffffff0049f003c,
+    '__ZN9ApplePMGRD2Ev': 0xfffffff0049f019c,
+    '__ZN9ApplePMGR10gMetaClassE': 0xfffffff006adf490,
+    '_planck_original_pmgr_nub_create': 0xfffffff004a22568,
+    '_planck_original_pmgr_nub_read': 0xfffffff004a24adc,
+    '_planck_original_pmgr_nub_write': 0xfffffff004a230ec,
+})
+for slot in (320, 321):
+    name = pentries[slot]
+    require('9ApplePMGR' in name, f'Expected ApplePMGR AON method at slot {slot}: {name}')
+    bindings[name] = struct.unpack_from('<Q', read(0xfffffff005ce26d8 + slot * 8, 8))[0]
+
 asm = OUT / 'original-bindings.S'
 asm.write_text(''.join(f'.globl {name}\n.set {name}, {va:#x}\n' for name, va in sorted(bindings.items())))
 sdk = run(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip()
@@ -241,6 +413,9 @@ objcopy = find_llvm_objcopy()
 late = OUT / 'NativeLegacyDisplay.late.o'
 run([objcopy, '--remove-section=__DATA,__mod_init_func',
      '--globalize-symbol=__GLOBAL__sub_I_NativeLegacyDisplay.cpp', obj, late])
+pmgr_late = OUT / 'PlanckPlatformPower.late.o'
+run([objcopy, '--remove-section=__DATA,__mod_init_func',
+     '--globalize-symbol=__GLOBAL__sub_I_PlanckPlatformPower.cpp', pmgr_obj, pmgr_late])
 
 # Build NativeGOPPresenter + NativeKeyStoreEvents (late-staged)
 print(run(['python3', ROOT / 'scripts/build-arm-driver.py', 'NativeGOPPresenter'], text=True), end='')
@@ -610,7 +785,10 @@ void native_legacy_display_probe(void) {
     native_legacy_display_checkpoint();
 }
 
+void planck_pmgr_probe(void);
+
 void native_legacy_display_late_probe(void) {
+    planck_pmgr_probe();
     planck_keystore_probe();
     {
         kern_return_t hid_rc = OSKextLoadKextWithIdentifier("com.apple.iokit.IOHIDFamily");
@@ -732,7 +910,7 @@ run(cmd, cwd=r['directory'])
 
 archive = OUT / 'libNativeLegacyDisplay.late.a'
 archive.unlink(missing_ok=True)
-run(['xcrun', 'ar', 'rcs', archive, late, OUT / 'original-bindings.o', probe_obj, gop_late, keyevents_late])
+run(['xcrun', 'ar', 'rcs', archive, late, pmgr_late, OUT / 'original-bindings.o', probe_obj, gop_late, keyevents_late])
 
 sources = [
     ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp',

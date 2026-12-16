@@ -299,8 +299,11 @@ static bool xhci_bulk(XhciState *x, bool dir_in, uint64_t phys, uint8_t *virt, u
     return true;
 }
 
+static volatile bool g_xhci_busy = false;
+
 static int bot_scsi_direct(XhciState *x, const uint8_t *cdb, uint8_t cdb_len,
                            uint32_t data_len, bool dir_in) {
+    g_xhci_busy = true;
     uint8_t *cbw = x->arena_v + kOffCtrlBuf;
     uint64_t cbw_p = x->arena_p + kOffCtrlBuf;
     memset(cbw, 0, 64);
@@ -313,18 +316,19 @@ static int bot_scsi_direct(XhciState *x, const uint8_t *cdb, uint8_t cdb_len,
     cbw[14] = cdb_len;
     memcpy(cbw + 15, cdb, cdb_len);
 
-    if (!xhci_bulk(x, false, cbw_p, cbw, 31)) return -1;
+    if (!xhci_bulk(x, false, cbw_p, cbw, 31)) { g_xhci_busy = false; return -1; }
 
     if (data_len > 0) {
         uint8_t *dbuf = x->arena_v + kOffDataBuf;
         uint64_t dphys = x->arena_p + kOffDataBuf;
-        if (!xhci_bulk(x, dir_in, dphys, dbuf, data_len)) return -2;
+        if (!xhci_bulk(x, dir_in, dphys, dbuf, data_len)) { g_xhci_busy = false; return -2; }
     }
 
     uint8_t *csw = x->arena_v + kOffCtrlBuf + 64;
     uint64_t csw_p = x->arena_p + kOffCtrlBuf + 64;
     memset(csw, 0, 32);
-    if (!xhci_bulk(x, true, csw_p, csw, 13)) return -3;
+    if (!xhci_bulk(x, true, csw_p, csw, 13)) { g_xhci_busy = false; return -3; }
+    g_xhci_busy = false;
     if (csw[0] != 'U' || csw[1] != 'S' || csw[2] != 'B' || csw[3] != 'S') return -4;
     return csw[12];
 }
@@ -919,7 +923,7 @@ extern "C" void planck_bootlog_putc(char c, int in_debugger) {
     } else {
         __atomic_store_n(&g_bootlog_len, kBootLogMaxBytes - 64u, __ATOMIC_RELEASE);
     }
-    if (c == '\n' && g_bootlog_start_lba && !g_bootlog_in_flush) {
+    if (c == '\n' && g_bootlog_start_lba && !g_bootlog_in_flush && !g_xhci_busy) {
         if (in_debugger || g_bootlog_gate == nullptr) {
             bootlog_flush_locked(in_debugger != 0);
         }
