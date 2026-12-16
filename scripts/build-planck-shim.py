@@ -707,7 +707,216 @@ static bool xhci_bringup(XhciState *x) {
     return false;
 }
 
+// =========================================================================
+// Live USB-C BOOTLOG.TXT writer (writes directly to verified contiguous
+// sectors of EFI/UniXNU/BOOTLOG.TXT on Part 1 FAT32 without modifying FAT)
+// =========================================================================
+static constexpr uint32_t kBootLogMaxBytes = 256 * 1024;
+static char g_bootlog_buf[kBootLogMaxBytes] __attribute__((aligned(4096)));
+static volatile uint32_t g_bootlog_len = 0;
+static volatile uint32_t g_bootlog_flushed = 0;
+static uint64_t g_bootlog_start_lba = 0;
+static uint32_t g_bootlog_max_secs = 0;
+static IOLock *g_bootlog_gate = nullptr;
+static volatile bool g_bootlog_in_flush = false;
+static uint64_t g_bootlog_last_flush_abs = 0;
+static uint64_t g_bootlog_flush_interval_abs = 0;
+
+static inline uint16_t rd_u16(const uint8_t *p) { return static_cast<uint16_t>(p[0] | (p[1] << 8)); }
+static inline uint32_t rd_u32(const uint8_t *p) {
+    return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8)
+         | (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
+}
+static inline uint64_t rd_u64(const uint8_t *p) {
+    return static_cast<uint64_t>(rd_u32(p)) | (static_cast<uint64_t>(rd_u32(p + 4)) << 32);
+}
+
+static bool xhci_rw_raw(XhciState *x, uint64_t lba, uint32_t nblks, void *buf, bool is_read) {
+    if (!x || !x->ready || x->block_size != 512 || lba > 0xffffffffull || nblks == 0 || nblks > 128) return false;
+    uint32_t bytes = nblks * 512u;
+    uint8_t *dbuf = x->arena_v + kOffDataBuf;
+    if (!is_read) memcpy(dbuf, buf, bytes);
+    uint8_t cdb[10] = {
+        static_cast<uint8_t>(is_read ? 0x28u : 0x2Au), 0,
+        static_cast<uint8_t>((lba >> 24) & 0xffu),
+        static_cast<uint8_t>((lba >> 16) & 0xffu),
+        static_cast<uint8_t>((lba >> 8) & 0xffu),
+        static_cast<uint8_t>(lba & 0xffu),
+        0,
+        static_cast<uint8_t>((nblks >> 8) & 0xffu),
+        static_cast<uint8_t>(nblks & 0xffu), 0
+    };
+    if (bot_scsi_direct(x, cdb, 10, bytes, is_read) != 0) return false;
+    if (is_read) memcpy(buf, dbuf, bytes);
+    return true;
+}
+
+static uint32_t fat32_next_clus(XhciState *x, uint64_t fat_lba, uint32_t clus) {
+    uint8_t sec[512];
+    uint64_t lba = fat_lba + (static_cast<uint64_t>(clus) * 4u) / 512u;
+    uint32_t off = (clus * 4u) % 512u;
+    if (!xhci_rw_raw(x, lba, 1, sec, true)) return 0x0fffffffu;
+    return rd_u32(sec + off) & 0x0fffffffu;
+}
+
+static bool fat32_find_entry(XhciState *x, uint64_t fat_lba, uint64_t data_lba,
+                             uint32_t spc, uint32_t dir_clus, const char name11[11],
+                             uint32_t *out_clus, uint32_t *out_size) {
+    uint8_t sec[512];
+    uint32_t clus = dir_clus;
+    for (int hop = 0; hop < 32 && clus >= 2 && clus < 0x0ffffff8u; ++hop) {
+        uint64_t clba = data_lba + static_cast<uint64_t>(clus - 2) * spc;
+        for (uint32_t s = 0; s < spc; ++s) {
+            if (!xhci_rw_raw(x, clba + s, 1, sec, true)) return false;
+            for (uint32_t e = 0; e < 512; e += 32) {
+                if (sec[e] == 0x00) return false;
+                if (sec[e] == 0xE5 || (sec[e + 11] & 0x0Fu) == 0x0Fu) continue;
+                if (memcmp(sec + e, name11, 11) == 0) {
+                    *out_clus = (static_cast<uint32_t>(rd_u16(sec + e + 20)) << 16)
+                              | static_cast<uint32_t>(rd_u16(sec + e + 26));
+                    if (out_size) *out_size = rd_u32(sec + e + 28);
+                    return true;
+                }
+            }
+        }
+        clus = fat32_next_clus(x, fat_lba, clus);
+    }
+    return false;
+}
+
+static void bootlog_flush_locked(bool force_sync) {
+    if (!g_bootlog_start_lba || !g_xhci.ready || g_bootlog_in_flush) return;
+    g_bootlog_in_flush = true;
+    uint32_t cur = __atomic_load_n(&g_bootlog_len, __ATOMIC_ACQUIRE);
+    uint32_t max_bytes = g_bootlog_max_secs * 512u;
+    if (cur > max_bytes - 32u) cur = max_bytes - 32u;
+    uint32_t prev = g_bootlog_flushed;
+    if (cur > prev || (force_sync && prev == 0)) {
+        uint32_t s_begin = prev / 512u;
+        uint32_t tail_end = cur + 24u;
+        if (tail_end > max_bytes) tail_end = max_bytes;
+        uint32_t s_end = (tail_end + 511u) / 512u;
+        if (s_end > g_bootlog_max_secs) s_end = g_bootlog_max_secs;
+        // Write a clean end marker right after cur so old previous-boot text is clearly separated
+        static const char kEndMark[24] = "\n--- BOOTLOG END ---\n  ";
+        uint8_t sec_buf[4096];
+        uint32_t s = s_begin;
+        while (s < s_end) {
+            uint32_t chunk = (s_end - s > 8u) ? 8u : (s_end - s);
+            uint32_t off = s * 512u;
+            uint32_t bytes = chunk * 512u;
+            memset(sec_buf, ' ', bytes);
+            if (off < cur) {
+                uint32_t copy_n = (cur - off < bytes) ? (cur - off) : bytes;
+                memcpy(sec_buf, g_bootlog_buf + off, copy_n);
+            }
+            if (cur >= off && cur < off + bytes) {
+                uint32_t m_off = cur - off;
+                uint32_t m_len = (bytes - m_off < 23u) ? (bytes - m_off) : 23u;
+                memcpy(sec_buf + m_off, kEndMark, m_len);
+                if (m_off + m_len < bytes) sec_buf[m_off + m_len] = '\n';
+            }
+            if (!xhci_rw_raw(&g_xhci, g_bootlog_start_lba + s, chunk, sec_buf, false)) break;
+            s += chunk;
+        }
+        g_bootlog_flushed = cur;
+        g_bootlog_last_flush_abs = mach_absolute_time();
+    }
+    g_bootlog_in_flush = false;
+}
+
+static void bootlog_locate_usb(XhciState *x) {
+    if (!x || !x->ready || x->block_size != 512) return;
+    uint8_t sec[512];
+    if (!xhci_rw_raw(x, 1, 1, sec, true) || memcmp(sec, "EFI PART", 8) != 0) return;
+    if (!xhci_rw_raw(x, 2, 1, sec, true)) return;
+    uint64_t p1_lba = rd_u64(sec + 32);
+    if (p1_lba == 0 || p1_lba > 1048576) return;
+
+    if (!xhci_rw_raw(x, p1_lba, 1, sec, true)) return;
+    uint16_t bps = rd_u16(sec + 11);
+    uint32_t spc = sec[13];
+    uint16_t rsvd = rd_u16(sec + 14);
+    uint8_t nfats = sec[16];
+    uint32_t fatsz = rd_u32(sec + 36);
+    uint32_t root_clus = rd_u32(sec + 44);
+    if (bps != 512 || spc == 0 || spc > 128 || nfats == 0 || fatsz == 0 || root_clus < 2) return;
+
+    uint64_t fat_lba = p1_lba + rsvd;
+    uint64_t data_lba = fat_lba + static_cast<uint64_t>(nfats) * fatsz;
+
+    uint32_t efi_clus = 0, uni_clus = 0, log_clus = 0, log_size = 0;
+    if (!fat32_find_entry(x, fat_lba, data_lba, spc, root_clus, "EFI        ", &efi_clus, nullptr)) return;
+    if (!fat32_find_entry(x, fat_lba, data_lba, spc, efi_clus,  "UNIXNU     ", &uni_clus, nullptr)) return;
+    if (!fat32_find_entry(x, fat_lba, data_lba, spc, uni_clus,  "BOOTLOG TXT", &log_clus, &log_size)) return;
+    if (log_clus < 2 || log_size < 4096) return;
+
+    uint64_t start_lba = data_lba + static_cast<uint64_t>(log_clus - 2) * spc;
+    if (!xhci_rw_raw(x, start_lba, 1, sec, true)) return;
+    if (memcmp(sec, "PLANCK_BOOTLOG_1", 16) != 0 && memcmp(sec, "=== PLANCK BOOT ", 16) != 0) {
+        printf("PlanckBootLog: BOOTLOG.TXT magic mismatch, disabled\n");
+        return;
+    }
+
+    uint32_t contig_clus = 1;
+    uint32_t cur_c = log_clus;
+    uint32_t max_clus = (kBootLogMaxBytes / (spc * 512u)) + 1u;
+    while (contig_clus < max_clus) {
+        uint32_t nxt = fat32_next_clus(x, fat_lba, cur_c);
+        if (nxt != cur_c + 1u) break;
+        cur_c = nxt;
+        contig_clus++;
+    }
+    uint32_t max_secs = contig_clus * spc;
+    uint32_t size_secs = log_size / 512u;
+    if (max_secs > size_secs) max_secs = size_secs;
+    if (max_secs > kBootLogMaxBytes / 512u) max_secs = kBootLogMaxBytes / 512u;
+    if (max_secs < 8) return;
+
+    clock_interval_to_absolutetime_interval(500, kMillisecondScale, &g_bootlog_flush_interval_abs);
+    g_bootlog_start_lba = start_lba;
+    g_bootlog_max_secs = max_secs;
+    printf("PlanckBootLog: armed EFI/UniXNU/BOOTLOG.TXT @ LBA %llu (%u KiB)\n",
+           (unsigned long long)start_lba, (max_secs * 512u) >> 10);
+    bootlog_flush_locked(true);
+}
+
+static void planck_bootlog_flusher(void *, wait_result_t) {
+    for (;;) {
+        IOSleep(1000);
+        if (g_bootlog_gate && g_bootlog_start_lba &&
+            __atomic_load_n(&g_bootlog_len, __ATOMIC_ACQUIRE) > g_bootlog_flushed) {
+            IOLockLock(g_bootlog_gate);
+            bootlog_flush_locked(false);
+            IOLockUnlock(g_bootlog_gate);
+        }
+    }
+}
+
 } // namespace
+
+extern "C" void planck_bootlog_putc(char c, int in_debugger) {
+    if (c == '\r' || c == '\0') return;
+    if (__atomic_load_n(&g_bootlog_len, __ATOMIC_RELAXED) == 0) {
+        static const char kHdr[] = "=== PLANCK BOOT LOG ===\n";
+        uint32_t expected = 0;
+        if (__atomic_compare_exchange_n(&g_bootlog_len, &expected, sizeof(kHdr) - 1, false,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+            memcpy(g_bootlog_buf, kHdr, sizeof(kHdr) - 1);
+        }
+    }
+    uint32_t pos = __atomic_fetch_add(&g_bootlog_len, 1u, __ATOMIC_ACQ_REL);
+    if (pos < kBootLogMaxBytes - 64u) {
+        g_bootlog_buf[pos] = c;
+    } else {
+        __atomic_store_n(&g_bootlog_len, kBootLogMaxBytes - 64u, __ATOMIC_RELEASE);
+    }
+    if (c == '\n' && g_bootlog_start_lba && !g_bootlog_in_flush) {
+        if (in_debugger || g_bootlog_gate == nullptr) {
+            bootlog_flush_locked(in_debugger != 0);
+        }
+    }
+}
 
 class PlanckXhciBlock : public IOBlockStorageDevice {
     OSDeclareDefaultStructors(PlanckXhciBlock)
@@ -754,6 +963,13 @@ public:
         g_planck_block = this;
         gate = IOLockAlloc();
         if (!gate) return false;
+        g_bootlog_gate = gate;
+        if (g_bootlog_start_lba) {
+            thread_t thr = nullptr;
+            if (kernel_thread_start(planck_bootlog_flusher, nullptr, &thr) == KERN_SUCCESS) {
+                thread_deallocate(thr);
+            }
+        }
         setProperty("device-type", "Generic");
         OSReturn r_sf = OSKext::loadKextWithIdentifier(
             "com.apple.iokit.IOStorageFamily", false, false,
@@ -905,6 +1121,14 @@ public:
                    (unsigned long long)block, (unsigned long long)count,
                    (unsigned)result);
         }
+        if (g_bootlog_start_lba && !g_bootlog_in_flush) {
+            uint32_t blen = __atomic_load_n(&g_bootlog_len, __ATOMIC_ACQUIRE);
+            if (blen > g_bootlog_flushed &&
+                ((blen - g_bootlog_flushed >= 2048u) ||
+                 (mach_absolute_time() - g_bootlog_last_flush_abs >= g_bootlog_flush_interval_abs))) {
+                bootlog_flush_locked(false);
+            }
+        }
         IOLockUnlock(gate);
 
         completion->action(completion->target, completion->parameter, result, done_blks * bsz);
@@ -992,6 +1216,8 @@ static void planck_xhci_startup(void) {
     printf("PlanckXhciBlock: early xHCI bringup starting...\n");
     if (!xhci_bringup(&g_xhci)) {
         printf("PlanckXhciBlock: early xHCI bringup found no mass storage\n");
+    } else {
+        bootlog_locate_usb(&g_xhci);
     }
 }
 

@@ -17,3 +17,16 @@ index 1111111..2222222 100644
 +    "     'IOProbeScore'    = 1000:32;"
 +    "   }"
      ")";
+diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
+index 1111111..2222222 100644
+--- a/osfmk/console/serial_console.c
++++ b/osfmk/console/serial_console.c
+@@ -260,6 +260,8 @@
+ 	if (c == '\n') {
+ 		_cnputc('\r', poll);
+ 	}
++	extern void planck_bootlog_putc(char c, int in_debugger);
++	planck_bootlog_putc(c, in_debugger ? 1 : 0);
+ 
+ 	cons_ops[idx].putc(c, poll);
+ }
