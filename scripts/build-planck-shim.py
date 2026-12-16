@@ -199,27 +199,31 @@ extern "C" volatile uint32_t native_legacy_gop_height;
 extern "C" volatile uint64_t native_legacy_gop_bytes;
 extern "C" volatile uint32_t planck_xhci_io_count;
 
-static void planck_draw_dot(uint32_t argb) {
+static void planck_draw_dot_at(uint32_t x0, uint32_t argb) {
     uint64_t v = native_legacy_gop_virtual;
     uint32_t w = native_legacy_gop_width;
     uint32_t h = native_legacy_gop_height;
     uint64_t bytes = native_legacy_gop_bytes;
-    if (!v || w < 64 || h < 64) return;
+    if (!v || w < x0 + 24 || h < 64) return;
     uint32_t stride_px = static_cast<uint32_t>((bytes / h) / 4u);
     if (stride_px < w) stride_px = w;
     volatile uint32_t *fb = reinterpret_cast<volatile uint32_t *>(v);
     for (uint32_t y = 8; y < 24; ++y) {
         volatile uint32_t *row = fb + static_cast<uint64_t>(y) * stride_px;
-        for (uint32_t x = 8; x < 24; ++x) {
+        for (uint32_t x = x0; x < x0 + 16; ++x) {
             row[x] = argb;
         }
     }
     __asm__ volatile("dsb sy" ::: "memory");
 }
 
+static inline void planck_draw_dot(uint32_t argb) { planck_draw_dot_at(8, argb); }
+static inline void planck_draw_dot2(uint32_t argb) { planck_draw_dot_at(28, argb); }
+
 static bool poll_event(XhciState *x, uint32_t want_type, Trb *out, uint32_t timeout_ms) {
     uint64_t deadline = 0;
     clock_interval_to_deadline(timeout_ms, kMillisecondScale, &deadline);
+    uint32_t skipped = 0, last_type = 0;
     for (;;) {
         Trb *e = &x->evt_v[x->evt_deq];
         dcache_civac(e, sizeof(Trb));
@@ -238,13 +242,14 @@ static bool poll_event(XhciState *x, uint32_t want_type, Trb *out, uint32_t time
                 if (out) *out = copy;
                 return true;
             }
-            continue;
+            skipped++;
+            last_type = type;
         }
         if (mach_absolute_time() >= deadline) {
             planck_screen_muted = 0;
             planck_draw_dot(0xffff0000u);
-            printf("PlanckXhciBlock: poll_event timeout want=%u sts=0x%08x p1=0x%08x deq=%u cyc=%u ectrl=0x%08x\n",
-                   want_type, mmio32(x->op, 0x04), mmio32(x->op, 0x400),
+            printf("PlanckXhciBlock: poll_event timeout want=%u skip=%u last=%u sts=0x%08x p1=0x%08x deq=%u cyc=%u ectrl=0x%08x\n",
+                   want_type, skipped, last_type, mmio32(x->op, 0x04), mmio32(x->op, 0x400),
                    x->evt_deq, x->evt_cycle, ctrl);
             return false;
         }
@@ -934,7 +939,9 @@ static void planck_bootlog_flusher(void *, wait_result_t) {
             __atomic_load_n(&g_bootlog_len, __ATOMIC_ACQUIRE) > g_bootlog_flushed) {
             planck_draw_dot(0xffffff00u);
             IOLockLock(g_bootlog_gate);
+            planck_draw_dot2(0xff80c0ffu);
             bootlog_flush_locked(false);
+            planck_draw_dot2(0xff000080u);
             IOLockUnlock(g_bootlog_gate);
             planck_draw_dot(alive_col);
         }
@@ -1107,8 +1114,10 @@ public:
     IOReturn doSynchronizeCache() override {
         if (!xhci || !xhci->ready) return kIOReturnNotReady;
         IOLockLock(gate);
+        planck_draw_dot2(0xffff00ffu);
         uint8_t cdb[10] = {0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0};
         bot_scsi_direct(xhci, cdb, 10, 0, false);
+        planck_draw_dot2(0xff000080u);
         IOLockUnlock(gate);
         return kIOReturnSuccess;
     }
@@ -1142,29 +1151,54 @@ public:
         uint8_t *dbuf = xhci->arena_v + kOffDataBuf;
         uint64_t done_blks = 0;
         IOReturn result = kIOReturnSuccess;
+        size_t bounce_cap = (total_bytes < kDataBufBytes) ? static_cast<size_t>(total_bytes) : static_cast<size_t>(kDataBufBytes);
+        uint8_t *bounce = static_cast<uint8_t *>(IOMallocData(bounce_cap));
 
-        IOLockLock(gate);
         while (done_blks < count) {
             uint32_t chunk = static_cast<uint32_t>((count - done_blks > max_blks) ? max_blks : (count - done_blks));
             uint32_t bytes = chunk * bsz;
             uint64_t off = done_blks * bsz;
-            if (!is_read) {
-                if (buffer->readBytes(off, dbuf, bytes) != bytes) {
-                    result = kIOReturnIOError;
-                    break;
+            if (bounce) {
+                if (!is_read) {
+                    if (buffer->readBytes(off, bounce, bytes) != bytes) {
+                        result = kIOReturnIOError;
+                        break;
+                    }
                 }
-            }
-            result = transferBlocks(block + done_blks, chunk, is_read);
-            if (result != kIOReturnSuccess) break;
-            if (is_read) {
-                if (buffer->writeBytes(off, dbuf, bytes) != bytes) {
-                    result = kIOReturnIOError;
-                    break;
+                IOLockLock(gate);
+                planck_draw_dot2(0xffc000ffu);
+                if (!is_read) memcpy(dbuf, bounce, bytes);
+                result = transferBlocks(block + done_blks, chunk, is_read);
+                if (is_read && result == kIOReturnSuccess) memcpy(bounce, dbuf, bytes);
+                planck_draw_dot2(0xff000080u);
+                IOLockUnlock(gate);
+                if (result != kIOReturnSuccess) break;
+                if (is_read) {
+                    if (buffer->writeBytes(off, bounce, bytes) != bytes) {
+                        result = kIOReturnIOError;
+                        break;
+                    }
                 }
+            } else {
+                IOLockLock(gate);
+                planck_draw_dot2(0xffc000ffu);
+                if (!is_read && buffer->readBytes(off, dbuf, bytes) != bytes) {
+                    result = kIOReturnIOError;
+                } else {
+                    result = transferBlocks(block + done_blks, chunk, is_read);
+                    if (is_read && result == kIOReturnSuccess && buffer->writeBytes(off, dbuf, bytes) != bytes) {
+                        result = kIOReturnIOError;
+                    }
+                }
+                planck_draw_dot2(0xff000080u);
+                IOLockUnlock(gate);
+                if (result != kIOReturnSuccess) break;
             }
             done_blks += chunk;
         }
-        uint32_t idx = ++io_log_count;
+        if (bounce) IOFreeData(bounce, bounce_cap);
+
+        uint32_t idx = __atomic_add_fetch(&io_log_count, 1u, __ATOMIC_RELAXED);
         planck_xhci_io_count = idx;
         if (idx <= 8 || result != kIOReturnSuccess) {
             printf("PlanckXhciBlock: IO#%u %s lba=%llu cnt=%llu res=0x%x\n",
@@ -1172,15 +1206,6 @@ public:
                    (unsigned long long)block, (unsigned long long)count,
                    (unsigned)result);
         }
-        if (g_bootlog_start_lba && !g_bootlog_in_flush) {
-            uint32_t blen = __atomic_load_n(&g_bootlog_len, __ATOMIC_ACQUIRE);
-            if (blen > g_bootlog_flushed &&
-                ((blen - g_bootlog_flushed >= 2048u) ||
-                 (mach_absolute_time() - g_bootlog_last_flush_abs >= g_bootlog_flush_interval_abs))) {
-                bootlog_flush_locked(false);
-            }
-        }
-        IOLockUnlock(gate);
 
         completion->action(completion->target, completion->parameter, result, done_blks * bsz);
         return kIOReturnSuccess;
