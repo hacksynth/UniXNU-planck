@@ -907,6 +907,11 @@ static void bootlog_locate_usb(XhciState *x) {
 }
 
 extern "C" void planck_diag_heartbeat(uint32_t secs) __attribute__((weak_import));
+extern "C" void planck_proc_dump(void) __attribute__((weak_import));
+
+static void planck_proc_dump_worker(void *, wait_result_t) {
+    if (&planck_proc_dump) planck_proc_dump();
+}
 
 static void planck_bootlog_flusher(void *, wait_result_t) {
     uint32_t secs = 0;
@@ -918,6 +923,12 @@ static void planck_bootlog_flusher(void *, wait_result_t) {
         planck_hb_last_abs = mach_absolute_time();
         uint32_t alive_col = (secs & 1u) ? 0xff00ff00u : 0xff00ffffu;
         planck_draw_dot(alive_col);
+        if ((secs == 185 || secs == 230) && &planck_proc_dump) {
+            thread_t pt = nullptr;
+            if (kernel_thread_start(planck_proc_dump_worker, nullptr, &pt) == KERN_SUCCESS) {
+                thread_deallocate(pt);
+            }
+        }
         if ((secs == 15 || secs == 30 || secs == 50 || secs == 75 || secs == 100 ||
              secs == 130 || secs == 150 || secs == 160 || secs == 170 || secs == 180 ||
              secs == 190 || secs == 200 || secs == 220 || secs == 240 || secs == 260 ||
@@ -946,6 +957,9 @@ static void planck_bootlog_flusher(void *, wait_result_t) {
 } // namespace
 
 extern "C" volatile uint32_t planck_xhci_io_count = 0;
+extern "C" volatile uint32_t planck_xhci_io_entered = 0;
+extern "C" volatile uint32_t planck_xhci_io_inflight = 0;
+extern "C" volatile uint32_t planck_xhci_io_stage = 0;
 extern "C" volatile uint64_t planck_hb_last_abs = 0;
 extern "C" volatile uint32_t planck_hb_secs = 0;
 extern "C" volatile uint32_t planck_hb_in_gate = 0;
@@ -1148,7 +1162,10 @@ public:
                               IOStorageAttributes *, IOStorageCompletion *completion) override {
         static uint32_t io_enter_count = 0;
         static uint32_t io_log_count = 0;
-        uint32_t eidx = ++io_enter_count;
+        uint32_t eidx = __atomic_add_fetch(&io_enter_count, 1u, __ATOMIC_RELAXED);
+        planck_xhci_io_entered = eidx;
+        __atomic_add_fetch(&planck_xhci_io_inflight, 1u, __ATOMIC_RELAXED);
+        planck_xhci_io_stage = 1;
         if (eidx <= 6) {
             printf("PlanckXhciBlock: ENTER IO#%u dir=%u lba=%llu cnt=%llu len=%llu\n",
                    eidx, buffer ? (unsigned)buffer->getDirection() : 99u,
@@ -1159,12 +1176,16 @@ public:
             block >= xhci->total_blocks || count > xhci->total_blocks - block) {
             printf("PlanckXhciBlock: BADARG IO#%u buf=%p comp=%p act=%p\n",
                    eidx, buffer, completion, completion ? (void *)completion->action : nullptr);
+            __atomic_sub_fetch(&planck_xhci_io_inflight, 1u, __ATOMIC_RELAXED);
             return kIOReturnBadArgument;
         }
         bool is_read = (buffer->getDirection() == kIODirectionIn);
         uint32_t bsz = xhci->block_size;
         uint64_t total_bytes = count * bsz;
-        if (buffer->getLength() < total_bytes) return kIOReturnBadArgument;
+        if (buffer->getLength() < total_bytes) {
+            __atomic_sub_fetch(&planck_xhci_io_inflight, 1u, __ATOMIC_RELAXED);
+            return kIOReturnBadArgument;
+        }
 
         uint32_t max_blks = kDataBufBytes / bsz;
         uint8_t *dbuf = xhci->arena_v + kOffDataBuf;
@@ -1179,13 +1200,16 @@ public:
             uint64_t off = done_blks * bsz;
             if (bounce) {
                 if (!is_read) {
+                    planck_xhci_io_stage = 2;
                     if (buffer->readBytes(off, bounce, bytes) != bytes) {
                         result = kIOReturnIOError;
                         break;
                     }
                 }
+                planck_xhci_io_stage = 3;
                 IOLockLock(gate);
                 planck_gate_phase = 1;
+                planck_xhci_io_stage = 4;
                 planck_draw_dot2(0xffc000ffu);
                 if (!is_read) memcpy(dbuf, bounce, bytes);
                 result = transferBlocks(block + done_blks, chunk, is_read);
@@ -1195,13 +1219,17 @@ public:
                 IOLockUnlock(gate);
                 if (result != kIOReturnSuccess) break;
                 if (is_read) {
+                    planck_xhci_io_stage = 5;
                     if (buffer->writeBytes(off, bounce, bytes) != bytes) {
                         result = kIOReturnIOError;
                         break;
                     }
                 }
             } else {
+                planck_xhci_io_stage = 3;
                 IOLockLock(gate);
+                planck_gate_phase = 1;
+                planck_xhci_io_stage = 4;
                 planck_draw_dot2(0xffc000ffu);
                 if (!is_read && buffer->readBytes(off, dbuf, bytes) != bytes) {
                     result = kIOReturnIOError;
@@ -1211,6 +1239,7 @@ public:
                         result = kIOReturnIOError;
                     }
                 }
+                planck_gate_phase = 0;
                 planck_draw_dot2(0xff000080u);
                 IOLockUnlock(gate);
                 if (result != kIOReturnSuccess) break;
@@ -1228,7 +1257,10 @@ public:
                    (unsigned)result);
         }
 
+        planck_xhci_io_stage = 6;
         completion->action(completion->target, completion->parameter, result, done_blks * bsz);
+        planck_xhci_io_stage = 0;
+        __atomic_sub_fetch(&planck_xhci_io_inflight, 1u, __ATOMIC_RELAXED);
         return kIOReturnSuccess;
     }
 };

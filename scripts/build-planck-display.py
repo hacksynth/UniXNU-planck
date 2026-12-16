@@ -923,9 +923,119 @@ cmd += ['-Wall', '-Wextra', '-Wno-unused-parameter', '-Wno-unnecessary-virtual-s
         '-mgeneral-regs-only', '-I', str(ROOT / '.cache/xnu-work/osfmk')]
 run(cmd, cwd=r['directory'])
 
+# Compile PlanckProcProbe.c using XNU's osfmk startup.o.json recipe
+proc_c = OUT / 'PlanckProcProbe.c'
+proc_c.write_text(r'''
+#include <kern/task.h>
+#include <kern/thread.h>
+#include <kern/simple_lock.h>
+#include <machine/machine_routines.h>
+#include <arm/thread.h>
+#include <string.h>
+#include <kern/misc_protos.h>
+
+struct proc; typedef struct proc *proc_t;
+extern char *proc_best_name(proc_t);
+extern int proc_pid(proc_t);
+extern task_t proc_task(proc_t);
+extern void proc_iterate(unsigned, int (*)(proc_t, void *), void *, int (*)(proc_t, void *), void *);
+#define PROC_RETURNED 0
+#define PROC_ALLPROCLIST (1U << 0)
+#define PROC_NOWAITTRANS (1U << 2)
+
+static const char *const kTargets[] = {
+    "launchd", "backboardd", "SpringBoard", "PreBoard", "runningboardd",
+    "lsd", "keybagd", "cfprefsd", "containermanagerd", "com.apple.datami",
+    "securityd", "datamigrator"
+};
+
+static int planck_proc_filter(proc_t p, void *arg) {
+    (void)arg;
+    const char *name = proc_best_name(p);
+    if (!name) return 0;
+    for (unsigned i = 0; i < sizeof(kTargets) / sizeof(kTargets[0]); ++i) {
+        if (!strcmp(name, kTargets[i])) return 1;
+    }
+    return 0;
+}
+
+static int planck_proc_inspect(proc_t p, void *arg) {
+    (void)arg;
+    const char *name = proc_best_name(p);
+    int pid = proc_pid(p);
+    task_t task = proc_task(p);
+    if (!task || !task_lock_try(task)) {
+        printf("PlanckProc: %s[%d] task busy/null\n", name ? name : "?", pid);
+        return PROC_RETURNED;
+    }
+    unsigned total = (unsigned)task->thread_count;
+    unsigned slide = task->task_shared_region_slide;
+    unsigned running = 0, waiting = 0, busy = 0, count = 0;
+    unsigned st0 = 0; int pri0 = 0;
+    uint64_t w0 = 0, c0 = 0, u0 = 0;
+    uint64_t u1 = 0, w1 = 0, c1 = 0;
+    thread_t thread;
+    queue_iterate(&task->threads, thread, thread_t, task_threads) {
+        if (count++ >= 64) break;
+        bool irq = ml_set_interrupts_enabled(false);
+        if (!simple_lock_try(&thread->sched_lock, &thread_lck_grp)) {
+            ++busy; ml_set_interrupts_enabled(irq); continue;
+        }
+        unsigned flags = (unsigned)thread->state;
+        running += (flags & TH_RUN) != 0;
+        waiting += (flags & TH_WAIT) != 0;
+        if (count == 1) {
+            st0 = flags; pri0 = thread->sched_pri;
+            w0 = (uint64_t)thread->wait_event;
+            c0 = (uint64_t)thread->continuation;
+            if (thread->machine.upcb) u0 = (uint64_t)get_saved_state_pc(thread->machine.upcb);
+        } else if (count == 2) {
+            w1 = (uint64_t)thread->wait_event;
+            c1 = (uint64_t)thread->continuation;
+            if (thread->machine.upcb) u1 = (uint64_t)get_saved_state_pc(thread->machine.upcb);
+        }
+        thread_unlock(thread);
+        ml_set_interrupts_enabled(irq);
+    }
+    task_unlock(task);
+    printf("PlanckProc: %s[%d] n=%u r=%u w=%u b=%u s=%x/%d W0=%llx C0=%llx U0=%llx U1=%llx C1=%llx +0x%x\n",
+           name ? name : "?", pid, total, running, waiting, busy, st0, pri0,
+           (unsigned long long)w0, (unsigned long long)c0, (unsigned long long)u0,
+           (unsigned long long)u1, (unsigned long long)c1, slide);
+    return PROC_RETURNED;
+}
+
+void planck_proc_dump(void) {
+    static volatile uint32_t dump_busy = 0;
+    if (__atomic_exchange_n(&dump_busy, 1, __ATOMIC_ACQUIRE)) return;
+    printf("PlanckProc: === snapshot begin ===\n");
+    proc_iterate(PROC_ALLPROCLIST | PROC_NOWAITTRANS, planck_proc_inspect, NULL, planck_proc_filter, NULL);
+    printf("PlanckProc: === snapshot end ===\n");
+    __atomic_store_n(&dump_busy, 0, __ATOMIC_RELEASE);
+}
+''')
+pr = json.loads((ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/osfmk/DEVELOPMENT/startup.o.json').read_text().strip().rstrip(','))
+pcmd, pargs, pj = [], pr['arguments'], 0
+proc_obj = OUT / 'PlanckProcProbe.o'
+while pj < len(pargs):
+    v = pargs[pj]
+    if v == pr['file']:
+        pcmd.append(str(proc_c))
+    elif v in ('-o', '-MF', '-MT', '-MJ'):
+        if v == '-o':
+            pcmd += ['-o', str(proc_obj)]
+        pj += 1
+    elif v == '-Xclang' and pj + 1 < len(pargs) and pargs[pj + 1].startswith('-W'):
+        pj += 1
+    elif not v.startswith('-W'):
+        pcmd.append(v)
+    pj += 1
+pcmd += ['-Wall', '-Wextra', '-Wno-unused-parameter', '-mgeneral-regs-only', '-I', str(ROOT / '.cache/xnu-work/osfmk')]
+run(pcmd, cwd=pr['directory'])
+
 archive = OUT / 'libNativeLegacyDisplay.late.a'
 archive.unlink(missing_ok=True)
-run(['xcrun', 'ar', 'rcs', archive, late, pmgr_late, OUT / 'original-bindings.o', probe_obj, gop_late, keyevents_late])
+run(['xcrun', 'ar', 'rcs', archive, late, pmgr_late, OUT / 'original-bindings.o', probe_obj, proc_obj, gop_late, keyevents_late])
 
 sources = [
     ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp',
