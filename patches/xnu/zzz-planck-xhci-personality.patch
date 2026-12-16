@@ -54,33 +54,8 @@ index 1111111..2222222 100644
 +	}
  
  #if DEVELOPMENT || DEBUG
-@@ -8175,4 +8189,182 @@
+@@ -8175,4 +8189,291 @@
   */
-+struct planck_ps_state {
-+	unsigned count;
-+	size_t used;
-+	char buf[2048];
-+};
-+
-+static int
-+planck_ps_cb(proc_t p, void *arg)
-+{
-+	struct planck_ps_state *st = (struct planck_ps_state *)arg;
-+	int pid = proc_getpid(p);
-+	if (pid <= 0) {
-+		return PROC_RETURNED;
-+	}
-+	st->count++;
-+	if (st->used + 32 < sizeof(st->buf)) {
-+		int n = snprintf(st->buf + st->used, sizeof(st->buf) - st->used,
-+		    "%s[%d]%s", p->p_comm, pid, (st->count % 8 == 0) ? "\n" : " ");
-+		if (n > 0) {
-+			st->used += (size_t)n;
-+		}
-+	}
-+	return PROC_RETURNED;
-+}
-+
 +void planck_diag_heartbeat(uint32_t secs);
 +void
 +planck_diag_heartbeat(uint32_t secs)
@@ -92,22 +67,136 @@ index 1111111..2222222 100644
 +	extern volatile uint32_t native_legacy_transfer_calls;
 +	extern volatile int native_legacy_transfer_status;
 +	extern volatile uint32_t native_legacy_retirement_calls;
-+	static struct planck_ps_state st;
-+	st.count = 0;
-+	st.used = 0;
-+	st.buf[0] = '\0';
-+	proc_iterate(PROC_ALLPROCLIST | PROC_NOWAITTRANS, planck_ps_cb, &st, NULL, NULL);
-+	printf("PlanckHB[t=%us]: procs=%u disp(cli=%u swap=%u res=%u/%u xfer=%u/0x%x ret=%u)\n",
-+	    secs, st.count, native_legacy_client_calls, native_legacy_swap_validation_calls,
++	extern volatile uint32_t native_aks_opens;
++	extern volatile uint32_t native_aks_calls;
++	printf("PlanckHB[t=%us]: disp(cli=%u swap=%u res=%u/%u xfer=%u/0x%x ret=%u) aks=%u/%u\n",
++	    secs, native_legacy_client_calls, native_legacy_swap_validation_calls,
 +	    native_legacy_swap_validation_result, native_legacy_swap_validation_reason,
 +	    native_legacy_transfer_calls, (unsigned)native_legacy_transfer_status,
-+	    native_legacy_retirement_calls);
-+	if (st.used > 0) {
-+		printf("PlanckPS:\n%s\n", st.buf);
-+	}
++	    native_legacy_retirement_calls, native_aks_opens, native_aks_calls);
 +}
 +
 +#if defined(XNU_OWNER_DATA_MOUNT) && XNU_OWNER_DATA_MOUNT && !(defined(XNU_BOOT_PROGRESS) && XNU_BOOT_PROGRESS)
++static uint32_t
++planck_chown_tree(const char *root_path, uid_t uid, gid_t gid, int skip_var_specials, vfs_context_t ctx)
++{
++	const size_t pool_cap = 512 * 1024;
++	const uint32_t max_dirs = 8192;
++	const uint32_t entries_cap = 8192;
++	char *pool = kalloc_data(pool_cap, Z_WAITOK);
++	uint32_t *q_off = kalloc_data(max_dirs * sizeof(uint32_t), Z_WAITOK);
++	uint8_t *entries = kalloc_data(entries_cap, Z_WAITOK);
++	char *child_path = kalloc_data(MAXPATHLEN, Z_WAITOK);
++	uint32_t fixed = 0;
++	if (!pool || !q_off || !entries || !child_path) {
++		goto out;
++	}
++	size_t pool_used = 0;
++	uint32_t q_head = 0, q_tail = 0;
++	size_t rlen = strlen(root_path) + 1;
++	if (rlen <= pool_cap) {
++		memcpy(pool, root_path, rlen);
++		q_off[q_tail++] = 0;
++		pool_used = rlen;
++	}
++	while (q_head < q_tail) {
++		const char *cur = pool + q_off[q_head++];
++		vnode_t dvp = NULLVP;
++		if (vnode_lookup(cur, VNODE_LOOKUP_NOFOLLOW, &dvp, ctx) != 0 || !dvp) {
++			continue;
++		}
++		{
++			struct vnode_attr va;
++			VATTR_INIT(&va);
++			VATTR_WANTED(&va, va_uid);
++			VATTR_WANTED(&va, va_gid);
++			if (vnode_getattr(dvp, &va, ctx) == 0 && (va.va_uid != uid || va.va_gid != gid)) {
++				struct vnode_attr sva;
++				VATTR_INIT(&sva);
++				VATTR_SET(&sva, va_uid, uid);
++				VATTR_SET(&sva, va_gid, gid);
++				if (strcmp(cur, "/private/var/mobile") == 0) {
++					VATTR_SET(&sva, va_mode, 0755);
++				}
++				if (vnode_setattr(dvp, &sva, ctx) == 0) {
++					fixed++;
++				}
++			}
++		}
++		if (vnode_vtype(dvp) == VDIR && VNOP_OPEN(dvp, FREAD, ctx) == 0) {
++			int is_var_root = skip_var_specials && (strcmp(cur, "/private/var") == 0);
++			off_t offset = 0;
++			for (int eof = 0; !eof;) {
++				uio_t uio = uio_create(1, offset, UIO_SYSSPACE, UIO_READ);
++				if (!uio) {
++					break;
++				}
++				uio_addiov(uio, CAST_USER_ADDR_T(entries), entries_cap);
++				int count = 0;
++				int rerr = vnode_readdir64(dvp, uio, VNODE_READDIR_EXTENDED, &eof, &count, ctx);
++				uint32_t filled = entries_cap - (uint32_t)uio_resid(uio);
++				offset = uio_offset(uio);
++				uio_free(uio);
++				if (rerr || !filled) {
++					break;
++				}
++				for (uint32_t at = 0; at + offsetof(struct direntry, d_name) < filled;) {
++					struct direntry *ent = (struct direntry *)(entries + at);
++					if (!ent->d_reclen || at + ent->d_reclen > filled) {
++						break;
++					}
++					at += ent->d_reclen;
++					const char *name = ent->d_name;
++					if (!ent->d_ino || !strcmp(name, ".") || !strcmp(name, "..")) {
++						continue;
++					}
++					if (is_var_root && (!strcmp(name, "mobile") ||
++					    !strcmp(name, "Keychains") || !strcmp(name, "staged_system_apps"))) {
++						continue;
++					}
++					vnode_t child = NULLVP;
++					if (vnode_lookupat(name, VNODE_LOOKUP_NOFOLLOW | VNODE_LOOKUP_NOCROSSMOUNT, &child, ctx, dvp) != 0 || !child) {
++						continue;
++					}
++					if (vnode_vtype(child) == VDIR) {
++						int clen = snprintf(child_path, MAXPATHLEN, "%s/%s", cur, name);
++						if (clen > 0 && (size_t)clen + 1 < MAXPATHLEN &&
++						    q_tail < max_dirs && pool_used + (size_t)clen + 1 <= pool_cap) {
++							memcpy(pool + pool_used, child_path, (size_t)clen + 1);
++							q_off[q_tail++] = (uint32_t)pool_used;
++							pool_used += (size_t)clen + 1;
++						}
++					} else {
++						struct vnode_attr va;
++						VATTR_INIT(&va);
++						VATTR_WANTED(&va, va_uid);
++						VATTR_WANTED(&va, va_gid);
++						if (vnode_getattr(child, &va, ctx) == 0 &&
++						    (va.va_uid == 99 || va.va_uid != uid || va.va_gid != gid)) {
++							struct vnode_attr sva;
++							VATTR_INIT(&sva);
++							VATTR_SET(&sva, va_uid, uid);
++							VATTR_SET(&sva, va_gid, gid);
++							if (vnode_setattr(child, &sva, ctx) == 0) {
++								fixed++;
++							}
++						}
++					}
++					vnode_put(child);
++				}
++			}
++			VNOP_CLOSE(dvp, FREAD, ctx);
++		}
++		vnode_put(dvp);
++	}
++out:
++	if (child_path) kfree_data(child_path, MAXPATHLEN);
++	if (entries) kfree_data(entries, entries_cap);
++	if (q_off) kfree_data(q_off, max_dirs * sizeof(uint32_t));
++	if (pool) kfree_data(pool, pool_cap);
++	return fixed;
++}
++
 +static const char planck_disabled_plist[] =
 +    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
 +    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
@@ -149,6 +238,26 @@ index 1111111..2222222 100644
 +planck_boot_watchdog_policy(proc_t p, user_addr_t scratch)
 +{
 +	vfs_context_t ctx = vfs_context_current();
++	{
++		vnode_t mvp = NULLVP;
++		int need_fix = 0;
++		if (vnode_lookup("/private/var/mobile", VNODE_LOOKUP_NOFOLLOW, &mvp, ctx) == 0 && mvp) {
++			struct vnode_attr mva;
++			VATTR_INIT(&mva);
++			VATTR_WANTED(&mva, va_uid);
++			VATTR_WANTED(&mva, va_mode);
++			if (vnode_getattr(mvp, &mva, ctx) == 0 && (mva.va_uid != 501 || (mva.va_mode & 0777) != 0755)) {
++				need_fix = 1;
++			}
++			vnode_put(mvp);
++		}
++		if (need_fix) {
++			uint32_t f_mob = planck_chown_tree("/private/var/mobile", 501, 501, 0, ctx);
++			uint32_t f_kc  = planck_chown_tree("/private/var/Keychains", 64, 0, 0, ctx);
++			uint32_t f_var = planck_chown_tree("/private/var", 0, 0, 1, ctx);
++			printf("PlanckVarFix: mobile=%u keychains=%u root=%u entries fixed!\n", f_mob, f_kc, f_var);
++		}
++	}
 +	static const char *const stat_dirs[] = {
 +		"/private/var", "/private/var/mobile", "/private/var/Keychains",
 +		"/private/var/containers", "/private/var/db"
@@ -237,7 +346,7 @@ index 1111111..2222222 100644
  void
  load_init_program(proc_t p)
  {
-@@ -8203,4 +8395,9 @@
+@@ -8203,4 +8504,9 @@
  	if (policy_error) panic("sheng watchdog launch policy failed: %d", policy_error);
  	boot_progress_stage("temporary watchdog launch policy ready");
 +#else
