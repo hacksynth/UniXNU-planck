@@ -563,7 +563,7 @@ void native_legacy_swap_stage(unsigned) {}
 void native_legacy_vsync_observed(unsigned, unsigned) {}
 void vc_progress_set(boolean_t enable, uint32_t vc_delay);
 
-static bool g_planck_console_handed_off = false;
+volatile int planck_screen_muted = 0;
 
 void native_legacy_swap_validation_observed(bool accepted, unsigned reason, const void *request, const void *surface) {
     uint32_t n = native_legacy_swap_validation_calls;
@@ -572,13 +572,14 @@ void native_legacy_swap_validation_observed(bool accepted, unsigned reason, cons
     native_legacy_swap_validation_reason = reason;
     native_legacy_swap_request = (uintptr_t)request;
     native_legacy_swap_surface = (uintptr_t)surface;
-    if (accepted && !g_planck_console_handed_off) {
-        g_planck_console_handed_off = true;
-        printf("PlanckDisplay: handing off screen console to iPadOS on first frame!\n");
+    if (accepted && !planck_screen_muted) {
+        printf("PlanckDisplay: muting screen console for iPadOS (BOOTLOG stays active)!\n");
         vc_progress_set(FALSE, 0);
-        PE_initialize_console(nullptr, kPEDisableScreen);
+        planck_screen_muted = 1;
     }
-    if (n < 24 || (!accepted && n < 48)) {
+    static uint32_t rej_logged = 0;
+    if (n < 24 || (!accepted && rej_logged < 32)) {
+        if (!accepted) rej_logged++;
         printf("PlanckDisplay: swap #%u acc=%u reason=%u surf=%llx\n",
                n, accepted ? 1u : 0u, reason, (uint64_t)(uintptr_t)surface);
     }
