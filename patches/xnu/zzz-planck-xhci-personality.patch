@@ -30,3 +30,127 @@ index 1111111..2222222 100644
  
  	cons_ops[idx].putc(c, poll);
  }
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 1111111..2222222 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8175,4 +8175,109 @@
+  */
++#if defined(XNU_OWNER_DATA_MOUNT) && XNU_OWNER_DATA_MOUNT && !(defined(XNU_BOOT_PROGRESS) && XNU_BOOT_PROGRESS)
++static const char planck_disabled_plist[] =
++    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
++    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
++    "<plist version=\"1.0\"><dict>"
++    "<key>com.apple.watchdogd</key><true/>"
++    "<key>com.apple.cameracaptured</key><true/>"
++    "<key>com.apple.identityservicesd</key><true/>"
++    "<key>com.apple.locationd</key><true/>"
++    "<key>com.apple.CommCenter</key><true/>"
++    "<key>com.apple.photoanalysisd</key><true/>"
++    "<key>com.apple.mediaanalysisd</key><true/>"
++    "<key>com.apple.mediastream.mstreamd</key><true/>"
++    "<key>com.apple.icloud.searchpartyd</key><true/>"
++    "<key>com.apple.findmy.findmybeaconingd</key><true/>"
++    "<key>com.apple.familycircled</key><true/>"
++    "<key>com.apple.financed</key><true/>"
++    "<key>com.apple.softwareupdateservicesd</key><true/>"
++    "<key>com.apple.ndoagent</key><true/>"
++    "<key>com.apple.biomesyncd</key><true/>"
++    "<key>com.apple.email.maild</key><true/>"
++    "<key>com.apple.amsengagementd</key><true/>"
++    "<key>com.apple.adid</key><true/>"
++    "<key>com.apple.eyereliefd</key><true/>"
++    "<key>com.apple.fairplayd.A2</key><true/>"
++    "<key>com.apple.passd</key><true/>"
++    "<key>com.apple.mobile.obliteration</key><true/>"
++    "<key>com.apple.coreduetd</key><true/>"
++    "<key>com.apple.PerfPowerServices</key><true/>"
++    "<key>com.apple.PerfPowerServicesExtended</key><true/>"
++    "<key>com.apple.perfpowermetricd</key><true/>"
++    "<key>com.apple.siriinferenced</key><true/>"
++    "<key>com.apple.siriknowledged</key><true/>"
++    "<key>com.apple.siriactionsd</key><true/>"
++    "<key>com.apple.duetexpertd</key><true/>"
++    "<key>com.apple.modelcatalogd</key><true/>"
++    "</dict></plist>\n";
++
++static int
++planck_boot_watchdog_policy(proc_t p, user_addr_t scratch)
++{
++	int enabled = 0;
++	if (!PE_parse_boot_argn("disable-watchdogd", &enabled, sizeof(enabled)) || enabled != 1) {
++		return 0;
++	}
++	const char *dir = "/private/var/db/com.apple.xpc.launchd";
++	const char *plist_path = "/private/var/db/com.apple.xpc.launchd/disabled.plist";
++	const char *marker_path = "/private/var/db/com.apple.xpc.launchd/disabled.migrated";
++	struct mkdir_args md = {.path = scratch + 0xa00, .mode = 0755};
++	int32_t result = 0;
++	int error = copyout(dir, md.path, strlen(dir) + 1);
++	if (!error) {
++		error = mkdir(p, &md, &result);
++		if (error == EEXIST) {
++			error = 0;
++		}
++	}
++	vfs_context_t ctx = vfs_context_current();
++	if (!error) {
++		vnode_t vp = NULLVP;
++		error = vnode_open(plist_path, O_CREAT | O_TRUNC | FWRITE | O_NOFOLLOW, 0644, 0, &vp, ctx);
++		if (!error) {
++			int resid = 0;
++			int len = (int)(sizeof(planck_disabled_plist) - 1);
++			error = vn_rdwr(UIO_WRITE, vp, (caddr_t)(uintptr_t)planck_disabled_plist, len, 0,
++			    UIO_SYSSPACE, IO_NOAUTH | IO_UNIT, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++			if (!error && resid) {
++				error = EIO;
++			}
++			if (!error) {
++				struct vnode_attr va;
++				VATTR_INIT(&va);
++				VATTR_SET(&va, va_mode, 0644);
++				VATTR_SET(&va, va_uid, 0);
++				VATTR_SET(&va, va_gid, 0);
++				error = vnode_setattr(vp, &va, ctx);
++			}
++			if (!error) {
++				error = VNOP_FSYNC(vp, MNT_WAIT, ctx);
++			}
++			int close_err = vnode_close(vp, FWRITE, ctx);
++			if (!error) {
++				error = close_err;
++			}
++		}
++	}
++	if (!error) {
++		vnode_t mvp = NULLVP;
++		error = vnode_open(marker_path, O_CREAT | FWRITE | O_NOFOLLOW, 0644, 0, &mvp, ctx);
++		if (!error) {
++			struct vnode_attr va;
++			VATTR_INIT(&va);
++			VATTR_SET(&va, va_mode, 0644);
++			VATTR_SET(&va, va_uid, 0);
++			VATTR_SET(&va, va_gid, 0);
++			(void)vnode_setattr(mvp, &va, ctx);
++			(void)VNOP_FSYNC(mvp, MNT_WAIT, ctx);
++			error = vnode_close(mvp, FWRITE, ctx);
++		}
++	}
++	printf("PlanckWatchdogPolicy: disabled.plist written (%zu bytes, err=%d)\n",
++	    sizeof(planck_disabled_plist) - 1, error);
++	return error;
++}
++#endif
+ void
+ load_init_program(proc_t p)
+ {
+@@ -8203,4 +8308,9 @@
+ 	if (policy_error) panic("sheng watchdog launch policy failed: %d", policy_error);
+ 	boot_progress_stage("temporary watchdog launch policy ready");
++#else
++	int policy_error = planck_boot_watchdog_policy(p, (user_addr_t)scratch_addr);
++	if (policy_error) {
++		printf("PlanckWatchdogPolicy: failed (%d)\n", policy_error);
++	}
+ #endif
+ #endif
