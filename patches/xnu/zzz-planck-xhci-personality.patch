@@ -34,7 +34,25 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 index 1111111..2222222 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -8175,4 +8175,109 @@
+@@ -942,5 +942,17 @@
+ 	bcopy((caddr_t)imgp->ip_ndp->ni_cnd.cn_nameptr, (caddr_t)p->p_comm,
+ 	    (unsigned)imgp->ip_ndp->ni_cnd.cn_namelen);
+ 	p->p_comm[imgp->ip_ndp->ni_cnd.cn_namelen] = '\0';
++	{
++		static const char *const planck_ui_procs[] = {
++			"backboardd", "SpringBoard", "PreBoard", "runningboardd",
++			"WindowServer", "lsd", "keybagd", "PosterBoard", "hidd"
++		};
++		for (unsigned ui_i = 0; ui_i < sizeof(planck_ui_procs) / sizeof(planck_ui_procs[0]); ui_i++) {
++			if (strcmp(p->p_comm, planck_ui_procs[ui_i]) == 0) {
++				printf("PlanckExec: %s[%d]\n", p->p_comm, proc_getpid(p));
++				break;
++			}
++		}
++	}
+ 
+ #if DEVELOPMENT || DEBUG
+@@ -8175,4 +8187,109 @@
   */
 +#if defined(XNU_OWNER_DATA_MOUNT) && XNU_OWNER_DATA_MOUNT && !(defined(XNU_BOOT_PROGRESS) && XNU_BOOT_PROGRESS)
 +static const char planck_disabled_plist[] =
@@ -144,7 +162,7 @@ index 1111111..2222222 100644
  void
  load_init_program(proc_t p)
  {
-@@ -8203,4 +8308,9 @@
+@@ -8203,4 +8320,9 @@
  	if (policy_error) panic("sheng watchdog launch policy failed: %d", policy_error);
  	boot_progress_stage("temporary watchdog launch policy ready");
 +#else
@@ -154,3 +172,30 @@ index 1111111..2222222 100644
 +	}
  #endif
  #endif
+diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
+index 1111111..2222222 100644
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -1512,6 +1512,21 @@
+ 	if (rv && strnstr(panic_on_eexit_pcomms, p->p_comm, sizeof(panic_on_eexit_pcomms))) {
+ 		panic("%s: Process %s with pid %d exited on error with code 0x%x.",
+ 		    __FUNCTION__, p->p_comm, proc_getpid(p), rv);
+ 	}
+ #endif
++	{
++		static const char *const planck_ui_procs[] = {
++			"backboardd", "SpringBoard", "PreBoard", "runningboardd",
++			"WindowServer", "lsd", "keybagd", "PosterBoard", "hidd"
++		};
++		for (unsigned ui_i = 0; ui_i < sizeof(planck_ui_procs) / sizeof(planck_ui_procs[0]); ui_i++) {
++			if (strcmp(p->p_comm, planck_ui_procs[ui_i]) == 0) {
++				printf("PlanckExit: %s[%d] rv=0x%x ns=%u code=0x%llx\n",
++				    p->p_comm, proc_getpid(p), rv,
++				    exit_reason ? exit_reason->osr_namespace : 0u,
++				    exit_reason ? (unsigned long long)exit_reason->osr_code : 0ULL);
++				break;
++			}
++		}
++	}
+ 
+ 	/*

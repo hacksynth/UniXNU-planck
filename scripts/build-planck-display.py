@@ -366,10 +366,18 @@ void native_legacy_gop_mapping_checkpoint(void) {}
 void native_legacy_client_checkpoint(void) {}
 void native_legacy_pm_observed(unsigned stage, IOReturn status, unsigned long ordinal) {
     native_legacy_pm_stage = stage; native_legacy_pm_status = status;
-    native_legacy_pm_ordinal = (uint32_t)ordinal; native_legacy_pm_calls = native_legacy_pm_calls + 1;
+    native_legacy_pm_ordinal = (uint32_t)ordinal;
+    uint32_t n = native_legacy_pm_calls;
+    native_legacy_pm_calls = n + 1;
     if (stage == 3) native_legacy_pm_callbacks = native_legacy_pm_callbacks + 1;
+    if (n < 8) printf("PlanckDisplay: pm #%u stage=%u status=0x%x ord=%lu\n", n, stage, (unsigned)status, ordinal);
 }
-void native_legacy_surface_rejected(uint64_t, uint64_t, uint32_t, uint32_t, uint64_t, uint64_t, uint64_t) {}
+void native_legacy_surface_rejected(uint64_t w, uint64_t h, uint32_t fmt, uint32_t planes, uint64_t stride, uint64_t alloc, uint64_t mem) {
+    static uint32_t rej_n = 0;
+    uint32_t n = rej_n++;
+    if (n < 16) printf("PlanckDisplay: surf REJ #%u %llux%llu fmt=0x%x planes=%u stride=%llu alloc=%llu mem=%llu\n",
+                       n, w, h, fmt, planes, stride, alloc, mem);
+}
 void native_legacy_frame_observed(unsigned kind, uint64_t count, uint64_t minx, uint64_t miny, uint64_t maxx, uint64_t maxy) {
     uint32_t n = native_legacy_frame_count;
     native_legacy_frame_count = n + 1;
@@ -379,20 +387,31 @@ void native_legacy_frame_colors_observed(const uint32_t *, const uint64_t *, uin
 void native_legacy_swap_stage(unsigned) {}
 void native_legacy_vsync_observed(unsigned, unsigned) {}
 void native_legacy_swap_validation_observed(bool accepted, unsigned reason, const void *request, const void *surface) {
-    native_legacy_swap_validation_calls = native_legacy_swap_validation_calls + 1;
+    uint32_t n = native_legacy_swap_validation_calls;
+    native_legacy_swap_validation_calls = n + 1;
     native_legacy_swap_validation_result = accepted;
     native_legacy_swap_validation_reason = reason;
     native_legacy_swap_request = (uintptr_t)request;
     native_legacy_swap_surface = (uintptr_t)surface;
+    if (n < 24 || (!accepted && n < 48)) {
+        printf("PlanckDisplay: swap #%u acc=%u reason=%u surf=%llx\n",
+               n, accepted ? 1u : 0u, reason, (uint64_t)(uintptr_t)surface);
+    }
 }
 void native_legacy_copy_timing_observed(uint64_t, uint64_t) {
     native_legacy_copy_n = native_legacy_copy_n + 1;
 }
 void native_legacy_transfer_observed(IOReturn status, const void *request, uint64_t bytes) {
-    native_legacy_transfer_calls = native_legacy_transfer_calls + 1;
+    uint32_t n = native_legacy_transfer_calls;
+    native_legacy_transfer_calls = n + 1;
     native_legacy_transfer_status = status;
     native_legacy_transfer_request = (uintptr_t)request;
     native_legacy_transfer_bytes = bytes;
+    if (n < 16 || (n % 60) == 0 || status != kIOReturnSuccess) {
+        if (n < 16 || (n % 60) == 0 || n < 32) {
+            printf("PlanckDisplay: xfer #%u status=0x%x bytes=%llu\n", n, (unsigned)status, bytes);
+        }
+    }
 }
 bool native_legacy_gpu_offer(void *, IOMemoryDescriptor *, uint64_t, uint32_t, uint32_t, uint32_t) { return false; }
 void native_legacy_gpu_fallback_observed(int status) {
@@ -407,7 +426,11 @@ void native_legacy_retirement_observed(IOService *display) {
     native_legacy_retired_current = current; native_legacy_retired_pending = pending;
     native_legacy_retired_generation = completed; native_legacy_presented_generation = presented;
     native_legacy_retired_frames = frames;
-    native_legacy_retirement_calls = native_legacy_retirement_calls + 1;
+    uint32_t n = native_legacy_retirement_calls;
+    native_legacy_retirement_calls = n + 1;
+    if (n < 16 || (n % 60) == 0) {
+        printf("PlanckDisplay: retire #%u comp=%u pres=%u frames=%u\n", n, completed, presented, frames);
+    }
 }
 void native_legacy_registration_observed(IOService *) {
     native_legacy_registration_calls = native_legacy_registration_calls + 1;
@@ -421,6 +444,12 @@ void native_legacy_client_enter(task_t task, uint32_t type) {
 void native_legacy_client_observed(IOReturn status, IOUserClient *client) {
     native_legacy_client_status = status;
     native_legacy_client_object = (uintptr_t)client;
+    if (native_legacy_client_calls <= 16) {
+        const char *cls = client ? client->getMetaClass()->getClassName() : "null";
+        printf("PlanckDisplay: client #%u pid=%d type=%u status=0x%x cls=%s\n",
+               native_legacy_client_calls, native_legacy_client_pid, native_legacy_client_type,
+               (unsigned)status, cls);
+    }
 }
 bool native_legacy_gop_mapping_observed(IOService *object, IOMemoryMap *mapping, uint32_t width, uint32_t height) {
     if ((uintptr_t)object != native_legacy_object) panic("NativeLegacyDisplay: wrong mapping owner");
@@ -509,7 +538,11 @@ size_t native_aks_device_id(uint8_t *out, size_t capacity) {
     if (chosen) chosen->release();
     return n;
 }
-void native_aks_opened(void) { native_aks_opens = native_aks_opens + 1; }
+void native_aks_opened(void) {
+    uint32_t n = native_aks_opens;
+    native_aks_opens = n + 1;
+    if (n < 8) printf("PlanckKeyStore: client open #%u\n", n);
+}
 void native_aks_call(uint32_t, int32_t) { native_aks_calls = native_aks_calls + 1; }
 
 static void planck_keystore_probe(void) {
@@ -579,6 +612,14 @@ void native_legacy_display_probe(void) {
 
 void native_legacy_display_late_probe(void) {
     planck_keystore_probe();
+    {
+        kern_return_t hid_rc = OSKextLoadKextWithIdentifier("com.apple.iokit.IOHIDFamily");
+        kern_return_t drv_rc = (hid_rc == KERN_SUCCESS)
+            ? OSKext::loadKextWithIdentifier("com.apple.iokit.IOHIDEventDriver",
+                  true, false, kOSKextExcludeNone, kOSKextExcludeNone, nullptr)
+            : hid_rc;
+        printf("PlanckHID: IOHIDFamily=%d IOHIDEventDriver=%d\n", (int)hid_rc, (int)drv_rc);
+    }
     IOService *display = pendingLegacyDisplay;
     if (!display) { native_legacy_display_checkpoint(); return; }
     pendingLegacyDisplay = nullptr;
