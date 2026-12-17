@@ -2,6 +2,7 @@
 """Build GopFramebuffer (NativeLegacyDisplay + NativeGOPPresenter) and AppleKeyStoreState for planck (21H461)."""
 import hashlib
 import json
+import os
 import shutil
 import struct
 import subprocess
@@ -40,9 +41,18 @@ def find_llvm_objcopy():
     raise SystemExit('llvm-objcopy not found')
 
 
-# Locate our prelinked 21H461 kernel.macho to verify all IOMobileGraphicsFamily & IOSurface addresses.
-candidate = ROOT.parent / 'kernel/kernel.macho'
-require(candidate.is_file(), f'Expected prelinked 21H461 kernel at {candidate}')
+# Locate a 21H461 kernel image to verify all IOMobileGraphicsFamily & IOSurface
+# addresses. Prefer the prelinked output of a previous build; in a clean tree
+# (CI) it does not exist yet when archives run, so fall back to the decompressed
+# original kernelcache fetched from the IPSW (out/ipsw/<build>/), which carries
+# the same kext symbols at the same addresses.
+_candidates = [Path(os.environ['UNIXNU_KERNELCACHE'])] if os.environ.get('UNIXNU_KERNELCACHE') else []
+_candidates.append(ROOT.parent / 'kernel/kernel.macho')
+_candidates += sorted(ROOT.parents[1].glob('ipsw/*/kernelcache.decompressed'))
+candidate = next((p for p in _candidates if p.is_file()), None)
+require(candidate is not None,
+        'Expected prelinked 21H461 kernel or fetched kernelcache; tried: '
+        + ', '.join(str(p) for p in _candidates))
 old = candidate.read_bytes()
 old_image = macho(old)
 names = {n: v for v, group in exports(old, old_image).items() for n in group}
