@@ -198,6 +198,7 @@ extern "C" volatile uint32_t native_legacy_gop_width;
 extern "C" volatile uint32_t native_legacy_gop_height;
 extern "C" volatile uint64_t native_legacy_gop_bytes;
 extern "C" volatile uint32_t planck_xhci_io_count;
+extern "C" volatile uint32_t planck_xhci_io_inflight;
 extern "C" volatile uint64_t planck_hb_last_abs;
 extern "C" volatile uint32_t planck_hb_secs;
 extern "C" volatile uint32_t planck_hb_in_gate;
@@ -908,6 +909,21 @@ static void bootlog_locate_usb(XhciState *x) {
 
 extern "C" void planck_diag_heartbeat(uint32_t secs) __attribute__((weak_import));
 extern "C" void planck_proc_dump(void) __attribute__((weak_import));
+extern "C" void planck_dump_thread(void *tptr) __attribute__((weak_import));
+
+struct ActiveIoSlot {
+    void *volatile tid;
+    uint64_t lba;
+    uint32_t cnt;
+    volatile uint32_t done;
+    uint32_t dir;
+    volatile uint32_t stage;
+    uint32_t cap;
+    uint64_t enter_abs;
+};
+static ActiveIoSlot g_active_io[16] = {};
+static uint64_t g_stuck_warn_abs = 0;
+static uint64_t g_stuck_panic_abs = 0;
 
 static void planck_proc_dump_worker(void *, wait_result_t) {
     if (&planck_proc_dump) planck_proc_dump();
@@ -915,6 +931,8 @@ static void planck_proc_dump_worker(void *, wait_result_t) {
 
 static void planck_bootlog_flusher(void *, wait_result_t) {
     uint32_t secs = 0;
+    clock_interval_to_absolutetime_interval(15, kSecondScale, &g_stuck_warn_abs);
+    clock_interval_to_absolutetime_interval(22, kSecondScale, &g_stuck_panic_abs);
     planck_hb_last_abs = mach_absolute_time();
     for (;;) {
         IOSleep(1000);
@@ -923,6 +941,43 @@ static void planck_bootlog_flusher(void *, wait_result_t) {
         planck_hb_last_abs = mach_absolute_time();
         uint32_t alive_col = (secs & 1u) ? 0xff00ff00u : 0xff00ffffu;
         planck_draw_dot(alive_col);
+        {
+            uint64_t now = mach_absolute_time();
+            int panic_slot = -1;
+            uint32_t panic_age = 0;
+            for (int si = 0; si < 16; ++si) {
+                void *t = __atomic_load_n(&g_active_io[si].tid, __ATOMIC_ACQUIRE);
+                if (!t) continue;
+                uint64_t ent = g_active_io[si].enter_abs;
+                if (now > ent && (now - ent) >= g_stuck_warn_abs) {
+                    uint64_t ns = 0;
+                    absolutetime_to_nanoseconds(now - ent, &ns);
+                    uint32_t age_s = static_cast<uint32_t>(ns / 1000000000ull);
+                    printf("PlanckIOStuck: slot=%d tid=%p lba=%llu cnt=%u done=%u dir=%u st=%u cap=%u age=%us\n",
+                           si, t, (unsigned long long)g_active_io[si].lba, g_active_io[si].cnt,
+                           g_active_io[si].done, g_active_io[si].dir, g_active_io[si].stage,
+                           g_active_io[si].cap, age_s);
+                    if (&planck_dump_thread) planck_dump_thread(t);
+                    if ((now - ent) >= g_stuck_panic_abs && panic_slot < 0) {
+                        panic_slot = si;
+                        panic_age = age_s;
+                    }
+                }
+            }
+            if (panic_slot >= 0) {
+                if (g_bootlog_gate && g_bootlog_start_lba) {
+                    IOLockLock(g_bootlog_gate);
+                    bootlog_flush_locked(true);
+                    IOLockUnlock(g_bootlog_gate);
+                }
+                planck_screen_muted = 0;
+                panic("PlanckIOStuck: inf=%u slot=%d lba=%llu cnt=%u done=%u dir=%u st=%u age=%us",
+                      planck_xhci_io_inflight, panic_slot,
+                      (unsigned long long)g_active_io[panic_slot].lba,
+                      g_active_io[panic_slot].cnt, g_active_io[panic_slot].done,
+                      g_active_io[panic_slot].dir, g_active_io[panic_slot].stage, panic_age);
+            }
+        }
         if ((secs == 185 || secs == 230 || secs == 300 || secs == 420) && &planck_proc_dump) {
             thread_t pt = nullptr;
             if (kernel_thread_start(planck_proc_dump_worker, nullptr, &pt) == KERN_SUCCESS) {
@@ -1192,6 +1247,23 @@ public:
         uint64_t done_blks = 0;
         IOReturn result = kIOReturnSuccess;
         size_t bounce_cap = (total_bytes < kDataBufBytes) ? static_cast<size_t>(total_bytes) : static_cast<size_t>(kDataBufBytes);
+        ActiveIoSlot *aslot = nullptr;
+        void *me = reinterpret_cast<void *>(current_thread());
+        for (int si = 0; si < 16; ++si) {
+            void *expect = nullptr;
+            if (__atomic_compare_exchange_n(&g_active_io[si].tid, &expect, me, false,
+                                            __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                aslot = &g_active_io[si];
+                aslot->lba = block;
+                aslot->cnt = static_cast<uint32_t>(count);
+                aslot->done = 0;
+                aslot->dir = is_read ? 1u : 0u;
+                aslot->stage = 1;
+                aslot->cap = static_cast<uint32_t>(bounce_cap);
+                aslot->enter_abs = mach_absolute_time();
+                break;
+            }
+        }
         uint8_t *bounce = static_cast<uint8_t *>(IOMallocData(bounce_cap));
 
         while (done_blks < count) {
@@ -1201,15 +1273,18 @@ public:
             if (bounce) {
                 if (!is_read) {
                     planck_xhci_io_stage = 2;
+                    if (aslot) aslot->stage = 2;
                     if (buffer->readBytes(off, bounce, bytes) != bytes) {
                         result = kIOReturnIOError;
                         break;
                     }
                 }
                 planck_xhci_io_stage = 3;
+                if (aslot) aslot->stage = 3;
                 IOLockLock(gate);
                 planck_gate_phase = 1;
                 planck_xhci_io_stage = 4;
+                if (aslot) aslot->stage = 4;
                 planck_draw_dot2(0xffc000ffu);
                 if (!is_read) memcpy(dbuf, bounce, bytes);
                 result = transferBlocks(block + done_blks, chunk, is_read);
@@ -1220,6 +1295,7 @@ public:
                 if (result != kIOReturnSuccess) break;
                 if (is_read) {
                     planck_xhci_io_stage = 5;
+                    if (aslot) aslot->stage = 5;
                     if (buffer->writeBytes(off, bounce, bytes) != bytes) {
                         result = kIOReturnIOError;
                         break;
@@ -1227,9 +1303,11 @@ public:
                 }
             } else {
                 planck_xhci_io_stage = 3;
+                if (aslot) aslot->stage = 3;
                 IOLockLock(gate);
                 planck_gate_phase = 1;
                 planck_xhci_io_stage = 4;
+                if (aslot) aslot->stage = 4;
                 planck_draw_dot2(0xffc000ffu);
                 if (!is_read && buffer->readBytes(off, dbuf, bytes) != bytes) {
                     result = kIOReturnIOError;
@@ -1245,7 +1323,10 @@ public:
                 if (result != kIOReturnSuccess) break;
             }
             done_blks += chunk;
+            if (aslot) aslot->done = static_cast<uint32_t>(done_blks);
         }
+        planck_xhci_io_stage = 6;
+        if (aslot) aslot->stage = 6;
         if (bounce) IOFreeData(bounce, bounce_cap);
 
         uint32_t idx = __atomic_add_fetch(&io_log_count, 1u, __ATOMIC_RELAXED);
@@ -1257,9 +1338,11 @@ public:
                    (unsigned)result);
         }
 
-        planck_xhci_io_stage = 6;
+        planck_xhci_io_stage = 7;
+        if (aslot) aslot->stage = 7;
         completion->action(completion->target, completion->parameter, result, done_blks * bsz);
         planck_xhci_io_stage = 0;
+        if (aslot) __atomic_store_n(&aslot->tid, nullptr, __ATOMIC_RELEASE);
         __atomic_sub_fetch(&planck_xhci_io_inflight, 1u, __ATOMIC_RELAXED);
         return kIOReturnSuccess;
     }

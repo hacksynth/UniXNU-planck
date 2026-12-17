@@ -1239,6 +1239,29 @@ static int planck_proc_inspect(proc_t p, void *arg) {
     return PROC_RETURNED;
 }
 
+void planck_dump_thread(void *tptr) {
+    thread_t t = (thread_t)tptr;
+    if (!t) return;
+    bool irq = ml_set_interrupts_enabled(false);
+    if (!simple_lock_try(&t->sched_lock, &thread_lck_grp)) {
+        ml_set_interrupts_enabled(irq);
+        printf("PlanckIOStuckThread: tid=%p sched_lock busy\n", tptr);
+        return;
+    }
+    unsigned st = (unsigned)t->state;
+    int pri = t->sched_pri;
+    uint64_t wev = (uint64_t)t->wait_event;
+    uint64_t cont = (uint64_t)t->continuation;
+    uint64_t kpc = t->machine.kpcb ? (uint64_t)get_saved_state_pc(t->machine.kpcb) : 0;
+    uint64_t klr = t->machine.kpcb ? (uint64_t)get_saved_state_lr(t->machine.kpcb) : 0;
+    uint64_t upc = t->machine.upcb ? (uint64_t)get_saved_state_pc(t->machine.upcb) : 0;
+    thread_unlock(t);
+    ml_set_interrupts_enabled(irq);
+    printf("PlanckIOStuckThread: tid=%p state=0x%x pri=%d W=%llx C=%llx kpc=%llx klr=%llx upc=%llx\n",
+           tptr, st, pri, (unsigned long long)wev, (unsigned long long)cont,
+           (unsigned long long)kpc, (unsigned long long)klr, (unsigned long long)upc);
+}
+
 void planck_proc_dump(void) {
     static volatile uint32_t dump_busy = 0;
     if (__atomic_exchange_n(&dump_busy, 1, __ATOMIC_ACQUIRE)) return;
