@@ -404,6 +404,224 @@ for slot in (320, 321):
     require('9ApplePMGR' in name, f'Expected ApplePMGR AON method at slot {slot}: {name}')
     bindings[name] = struct.unpack_from('<Q', read(0xfffffff005ce26d8 + slot * 8, 8))[0]
 
+# Generate OriginalHidDeviceABI.h and PlanckHidInput.cpp (virtual IOHIDDevice under IOHIDResource for 21H461)
+hid_vptr = 0xfffffff005d045c0
+hid_methods = struct.unpack('<207Q', read(hid_vptr, 207 * 8))
+require(hid_methods[181] == 0xfffffff004add0c4 and
+        read(0xfffffff004ad94f8, 16) == bytes.fromhex('fd7bbfa9fd0300912bd90094489100f0'),
+        'Exact 21H461 IOHIDDevice ABI check')
+hid_hdr = '''// Generated exact IOHIDDevice ABI for 21H461.
+#pragma once
+#include <IOKit/IOService.h>
+#include <IOKit/IOMemoryDescriptor.h>
+class IOHIDDevice : public IOService {
+ OSDeclareAbstractStructors(IOHIDDevice)
+ unsigned char originalPrivate[0xd0-sizeof(IOService)];
+public:
+ using IOService::setProperty;
+ IOReturn Dispatch(IORPC) override;
+ void free() override;
+ bool init(OSDictionary *properties=nullptr) override;
+ bool setProperty(const OSSymbol *,OSObject *) override;
+ bool willTerminate(IOService *,IOOptionBits) override;
+ IOReturn configureReport(IOReportChannelList *,IOReportConfigureAction,void *,void *) override;
+ IOReturn updateReport(IOReportChannelList *,IOReportUpdateAction,void *,void *) override;
+ bool start(IOService *) override;
+ void stop(IOService *) override;
+ bool handleOpen(IOService *,IOOptionBits,void *) override;
+ void handleClose(IOService *,IOOptionBits) override;
+ bool handleIsOpen(const IOService *) const override;
+ bool matchPropertyTable(OSDictionary *,SInt32 *) override;
+ IOReturn message(UInt32,IOService *,void *) override;
+ IOReturn newUserClient(task_t,void *,UInt32,OSDictionary *,IOUserClient **) override;
+'''
+for hi in range(168, 207):
+    if hi == 171:
+        hid_hdr += ' virtual OSString *newTransportString() const;\n'
+    elif hi == 173:
+        hid_hdr += ' virtual OSString *newProductString() const;\n'
+    elif hi == 180:
+        hid_hdr += ' virtual IOReturn newReportDescriptor(IOMemoryDescriptor **) const=0;\n'
+    elif hi == 181:
+        hid_hdr += ' virtual IOReturn handleReport(IOMemoryDescriptor *,unsigned,IOOptionBits);\n'
+    else:
+        hid_hdr += f' virtual __attribute__((deprecated("Unqualified HID slot"))) void opaque{hi}();\n'
+hid_hdr += '};\nstatic_assert(sizeof(IOHIDDevice)==0xd0,"Original IOHIDDevice size");\n'
+(OUT / 'OriginalHidDeviceABI.h').write_text(hid_hdr)
+
+hid_cpp = OUT / 'PlanckHidInput.cpp'
+hid_cpp.write_text(r'''// Virtual IOHIDDevice (Consumer Control Home + Keyboard) published under IOHIDResource for backboardd.
+#include "OriginalHidDeviceABI.h"
+#include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IOLib.h>
+#include <libkern/c++/OSMetaClass.h>
+#include <libkern/c++/OSString.h>
+#include <mach/kmod.h>
+
+extern kmod_info_t g_kernel_kmod_info;
+extern "C" {
+void planck_hid_static_init(void) __asm__("__GLOBAL__sub_I_PlanckHidInput.cpp");
+int printf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+}
+
+static const uint8_t kPlanckHidReportDescriptor[] = {
+    0x05, 0x0C,       // Usage Page (Consumer)
+    0x09, 0x01,       // Usage (Consumer Control)
+    0xA1, 0x01,       // Collection (Application)
+    0x85, 0x01,       //   Report ID (1)
+    0x15, 0x00,       //   Logical Minimum (0)
+    0x25, 0x01,       //   Logical Maximum (1)
+    0x75, 0x01,       //   Report Size (1)
+    0x95, 0x04,       //   Report Count (4)
+    0x09, 0x40,       //   Usage (Menu / Home)
+    0x09, 0x30,       //   Usage (Power)
+    0x09, 0xE9,       //   Usage (Volume Increment)
+    0x09, 0xEA,       //   Usage (Volume Decrement)
+    0x81, 0x02,       //   Input (Data,Var,Abs)
+    0x75, 0x04,       //   Report Size (4)
+    0x95, 0x01,       //   Report Count (1)
+    0x81, 0x03,       //   Input (Const,Var,Abs)
+    0xC0,             // End Collection
+    0x05, 0x01,       // Usage Page (Generic Desktop)
+    0x09, 0x06,       // Usage (Keyboard)
+    0xA1, 0x01,       // Collection (Application)
+    0x85, 0x02,       //   Report ID (2)
+    0x05, 0x07,       //   Usage Page (Keyboard/Keypad)
+    0x19, 0xE0,       //   Usage Minimum (Left Control)
+    0x29, 0xE7,       //   Usage Maximum (Right GUI)
+    0x15, 0x00,       //   Logical Minimum (0)
+    0x25, 0x01,       //   Logical Maximum (1)
+    0x75, 0x01,       //   Report Size (1)
+    0x95, 0x08,       //   Report Count (8)
+    0x81, 0x02,       //   Input (Data,Var,Abs)
+    0x95, 0x01,       //   Report Count (1)
+    0x75, 0x08,       //   Report Size (8)
+    0x81, 0x01,       //   Input (Const)
+    0x95, 0x06,       //   Report Count (6)
+    0x75, 0x08,       //   Report Size (8)
+    0x15, 0x00,       //   Logical Minimum (0)
+    0x25, 0x65,       //   Logical Maximum (101)
+    0x05, 0x07,       //   Usage Page (Keyboard/Keypad)
+    0x19, 0x00,       //   Usage Minimum (0)
+    0x29, 0x65,       //   Usage Maximum (101)
+    0x81, 0x00,       //   Input (Data,Array)
+    0xC0              // End Collection
+};
+
+class PlanckHidInput : public IOHIDDevice {
+    OSDeclareDefaultStructors(PlanckHidInput)
+public:
+    bool init(OSDictionary *properties = nullptr) override {
+        return IOHIDDevice::init(properties);
+    }
+    bool start(IOService *provider) override {
+        setProperty("Built-In", kOSBooleanTrue);
+        setProperty("Transport", "Virtual");
+        setProperty("Product", "Planck Virtual HID");
+        return IOHIDDevice::start(provider);
+    }
+    OSString *newTransportString() const override {
+        return OSString::withCString("Virtual");
+    }
+    OSString *newProductString() const override {
+        return OSString::withCString("Planck Virtual HID");
+    }
+    IOReturn newReportDescriptor(IOMemoryDescriptor **descriptor) const override {
+        if (!descriptor) return kIOReturnBadArgument;
+        IOBufferMemoryDescriptor *buf = IOBufferMemoryDescriptor::withBytes(
+            kPlanckHidReportDescriptor, sizeof(kPlanckHidReportDescriptor), kIODirectionOut);
+        if (!buf) return kIOReturnNoMemory;
+        *descriptor = buf;
+        return kIOReturnSuccess;
+    }
+};
+
+OSDefineMetaClassAndStructors(PlanckHidInput, IOHIDDevice)
+
+extern "C" void planck_hid_input_probe(void) {
+    static bool done = false;
+    if (done) return;
+    done = true;
+    OSDictionary *match = IOService::serviceMatching("IOHIDResource");
+    IOService *resource = match ? IOService::waitForMatchingService(match, 5000000000ULL) : nullptr;
+    OSSafeReleaseNULL(match);
+    if (!resource) {
+        printf("PlanckHID: IOHIDResource not found\n");
+        return;
+    }
+    void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
+    if (!handle) { OSSafeReleaseNULL(resource); return; }
+    planck_hid_static_init();
+    int meta_rc = OSMetaClass::postModLoad(handle);
+    if (meta_rc) {
+        printf("PlanckHID: postModLoad failed (%d)\n", meta_rc);
+        OSSafeReleaseNULL(resource);
+        return;
+    }
+    IOService *dev = new PlanckHidInput;
+    bool ok = dev && dev->metaCast("IOHIDDevice") && dev->init() && dev->attach(resource) && dev->start(resource);
+    if (ok) {
+        printf("PlanckHID: PlanckHidInput (IOHIDDevice) published under IOHIDResource!\n");
+    } else {
+        printf("PlanckHID: PlanckHidInput publish failed (dev=%p)\n", dev);
+        if (dev) { dev->detach(resource); dev->release(); }
+    }
+    OSSafeReleaseNULL(resource);
+}
+''')
+
+hid_cmd, hid_args, hi_i = [], r_pmgr['arguments'], 0
+hid_obj = OUT / 'PlanckHidInput.o'
+while hi_i < len(hid_args):
+    v = hid_args[hi_i]
+    if v == r_pmgr['file']:
+        hid_cmd.append(str(hid_cpp))
+    elif v == '-o':
+        hid_cmd += ['-o', str(hid_obj)]
+        hi_i += 1
+    elif v == '-Xclang' and hi_i + 1 < len(hid_args) and hid_args[hi_i + 1].startswith('-W'):
+        hi_i += 1
+    elif not v.startswith('-W'):
+        hid_cmd.append(v)
+    hi_i += 1
+hid_cmd += ['-Wall', '-Wextra', '-Wno-unused-parameter', '-Wno-unnecessary-virtual-specifier',
+            '-Wno-c99-designator', '-Wno-reorder-init-list', '-Wno-deprecated-enum-enum-conversion',
+            '-mgeneral-regs-only', '-I', str(OUT), '-I', str(ROOT / '.cache/xnu-work/osfmk')]
+run(hid_cmd, cwd=r_pmgr['directory'])
+
+hid_raw = hid_obj.read_bytes()
+hid_img = macho(hid_raw)
+hid_st = next(p for c, p, _ in hid_img['commands'] if c == 2)
+hsy, hcount, hstrings, _ = struct.unpack_from('<4I', hid_raw, hid_st + 8)
+hsymbols = []
+for idx in range(hcount):
+    ix, kind, section, _, va = struct.unpack_from('<IBBHQ', hid_raw, hsy + idx * 16)
+    hsymbols.append((hid_raw[hstrings + ix:hid_raw.index(b'\0', hstrings + ix)].decode(), va, kind))
+hvtable = next(va for name, va, _ in hsymbols if name == '__ZTV14PlanckHidInput')
+hrelocs = {}
+for seg in hid_img['segments']:
+    for sec in seg['sections']:
+        if sec['va'] <= hvtable < sec['va'] + sec['size']:
+            ro, rc_cnt = struct.unpack_from('<2I', hid_raw, sec['command_offset'] + 56)
+            for idx in range(rc_cnt):
+                off, bits = struct.unpack_from('<2I', hid_raw, ro + idx * 8)
+                if bits >> 27 & 1 and bits >> 28 == 0 and bits >> 25 & 3 == 3:
+                    hrelocs[sec['va'] + off] = hsymbols[bits & 0xffffff][0]
+hentries = [hrelocs.get(hvtable + 16 + idx * 8) for idx in range(207)]
+require(all(hentries) and hvtable + 16 + 207 * 8 not in hrelocs, 'Exact 207-entry PlanckHidInput vtable')
+bindings.update({
+    '__ZN11IOHIDDeviceC2EPK11OSMetaClass': 0xfffffff004ad94f8,
+    '__ZN11IOHIDDeviceD2Ev': 0xfffffff004ad9518,
+    '__ZN11IOHIDDevice10gMetaClassE': 0xfffffff006ae6fa0,
+    '__ZTV11IOHIDDevice': hid_vptr - 16,
+    '__ZN11IOHIDDevice4initEP12OSDictionary': hid_methods[14],
+    '__ZN11IOHIDDevice5startEP9IOService': hid_methods[86],
+})
+for idx, name in enumerate(hentries):
+    if '11IOHIDDevice' in name:
+        bindings[name] = hid_methods[idx]
+hid_late = OUT / 'PlanckHidInput.late.o'
+
 asm = OUT / 'original-bindings.S'
 asm.write_text(''.join(f'.globl {name}\n.set {name}, {va:#x}\n' for name, va in sorted(bindings.items())))
 sdk = run(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip()
@@ -416,6 +634,8 @@ run([objcopy, '--remove-section=__DATA,__mod_init_func',
 pmgr_late = OUT / 'PlanckPlatformPower.late.o'
 run([objcopy, '--remove-section=__DATA,__mod_init_func',
      '--globalize-symbol=__GLOBAL__sub_I_PlanckPlatformPower.cpp', pmgr_obj, pmgr_late])
+run([objcopy, '--remove-section=__DATA,__mod_init_func',
+     '--globalize-symbol=__GLOBAL__sub_I_PlanckHidInput.cpp', hid_obj, hid_late])
 
 # Build NativeGOPPresenter + NativeKeyStoreEvents (late-staged)
 print(run(['python3', ROOT / 'scripts/build-arm-driver.py', 'NativeGOPPresenter'], text=True), end='')
@@ -801,6 +1021,7 @@ void native_legacy_display_probe(void) {
 }
 
 void planck_pmgr_probe(void);
+void planck_hid_input_probe(void);
 
 void native_legacy_display_late_probe(void) {
     planck_pmgr_probe();
@@ -812,6 +1033,9 @@ void native_legacy_display_late_probe(void) {
                   true, false, kOSKextExcludeNone, kOSKextExcludeNone, nullptr)
             : hid_rc;
         printf("PlanckHID: IOHIDFamily=%d IOHIDEventDriver=%d\n", (int)hid_rc, (int)drv_rc);
+        if (hid_rc == KERN_SUCCESS) {
+            planck_hid_input_probe();
+        }
     }
     IOService *display = pendingLegacyDisplay;
     if (!display) { native_legacy_display_checkpoint(); return; }
@@ -973,7 +1197,7 @@ static int planck_proc_inspect(proc_t p, void *arg) {
     unsigned running = 0, waiting = 0, busy = 0, count = 0;
     unsigned st0 = 0; int pri0 = 0;
     uint64_t w0 = 0, c0 = 0, u0 = 0;
-    uint64_t u1 = 0, w1 = 0, c1 = 0;
+    uint64_t run_pc = 0, run_lr = 0;
     thread_t thread;
     queue_iterate(&task->threads, thread, thread_t, task_threads) {
         if (count++ >= 64) break;
@@ -984,24 +1208,24 @@ static int planck_proc_inspect(proc_t p, void *arg) {
         unsigned flags = (unsigned)thread->state;
         running += (flags & TH_RUN) != 0;
         waiting += (flags & TH_WAIT) != 0;
+        if ((flags & TH_RUN) && !run_pc && thread->machine.upcb) {
+            run_pc = (uint64_t)get_saved_state_pc(thread->machine.upcb);
+            run_lr = (uint64_t)get_saved_state_lr(thread->machine.upcb);
+        }
         if (count == 1) {
             st0 = flags; pri0 = thread->sched_pri;
             w0 = (uint64_t)thread->wait_event;
             c0 = (uint64_t)thread->continuation;
             if (thread->machine.upcb) u0 = (uint64_t)get_saved_state_pc(thread->machine.upcb);
-        } else if (count == 2) {
-            w1 = (uint64_t)thread->wait_event;
-            c1 = (uint64_t)thread->continuation;
-            if (thread->machine.upcb) u1 = (uint64_t)get_saved_state_pc(thread->machine.upcb);
         }
         thread_unlock(thread);
         ml_set_interrupts_enabled(irq);
     }
     task_unlock(task);
-    printf("PlanckProc: %s[%d] n=%u r=%u w=%u b=%u s=%x/%d W0=%llx C0=%llx U0=%llx U1=%llx C1=%llx +0x%x\n",
+    printf("PlanckProc: %s[%d] n=%u r=%u w=%u b=%u s=%x/%d W0=%llx C0=%llx U0=%llx R=%llx/%llx +0x%x\n",
            name ? name : "?", pid, total, running, waiting, busy, st0, pri0,
            (unsigned long long)w0, (unsigned long long)c0, (unsigned long long)u0,
-           (unsigned long long)u1, (unsigned long long)c1, slide);
+           (unsigned long long)run_pc, (unsigned long long)run_lr, slide);
     return PROC_RETURNED;
 }
 
@@ -1035,7 +1259,7 @@ run(pcmd, cwd=pr['directory'])
 
 archive = OUT / 'libNativeLegacyDisplay.late.a'
 archive.unlink(missing_ok=True)
-run(['xcrun', 'ar', 'rcs', archive, late, pmgr_late, OUT / 'original-bindings.o', probe_obj, proc_obj, gop_late, keyevents_late])
+run(['xcrun', 'ar', 'rcs', archive, late, pmgr_late, hid_late, OUT / 'original-bindings.o', probe_obj, proc_obj, gop_late, keyevents_late])
 
 sources = [
     ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp',
