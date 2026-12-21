@@ -1611,9 +1611,10 @@ void run_probe(uint32_t mode) {
     bool coh_hw = (coh_arg == 1) ? coherence_probe(vm, gpu_ctx.output_bits) : false;
     bool coh_on = (coh_arg == 2) || (coh_arg == 1 && coh_hw);
     native_adreno_io_coherent = coh_on ? 1u : 0u;
-    // Keep owned BOs non-coherent by default (matching sheng): GPU-writable owned BOs mapped WB-ISH
-    // conflict with write-combined CPU views and stall sysmem pass cache cleans.
-    unsigned owned_coh = 0;
+    // Keep owned BOs coherent when HW IO-coherence passed (CPU WB + GPU WB-ISH):
+    // Turnip requires NativeAdrenoParamsOwnedCoherent to advertise VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+    // which metal2vulkan requires during Vulkan device selection. Override with gpu-owned-coherent=0.
+    unsigned owned_coh = 1;
     PE_parse_boot_argn("gpu-owned-coherent", &owned_coh, sizeof(owned_coh));
     native_adreno_owned_coherent = (coh_on && owned_coh) ? 1u : 0u;
 

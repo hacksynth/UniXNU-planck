@@ -1182,23 +1182,6 @@ extern "C" IOReturn native_adreno_new_user_client(IOService *provider,task_t own
     const bool kernel=owningTask==kernel_task;
     char opener[20]={};
     proc_selfname(opener,sizeof opener);
-    /* iconservicesagent has a tight 20 MiB jetsam high-watermark: loading Turnip/metal2vulkan
-     * immediately triggers EXC_RESOURCE + ReportCrash/coresymbolicationd during app launches.
-     * Refuse GPU access by default so it uses low-memory CPU icon rendering (matches sheng's
-     * CI_ENABLE_METAL_GPU=0 policy). Override with boot-arg gpu-iconservices=1. */
-    if(!kernel && !strncmp(opener,"iconservicesagen",16)) {
-        unsigned allow_icon=0;
-        PE_parse_boot_argn("gpu-iconservices",&allow_icon,sizeof allow_icon);
-        if(!allow_icon) {
-            connection->release();
-            IOLockLock(g.lock);
-            if(NativeAdrenoClientRecord *rec=clientRecord(opener)) {
-                rec->refused=rec->refused+1;rec->last_refusal=uint32_t(kIOReturnNotPermitted);
-            }
-            IOLockUnlock(g.lock);
-            return kIOReturnNotPermitted;
-        }
-    }
     if(!kernel && (macf || resolver!=uint32_t(kIOReturnSuccess))) {
         connection->setProperty("NativeSandboxGrant",kOSBooleanTrue);
         native_adreno_metal_diag.grants=native_adreno_metal_diag.grants+1;
