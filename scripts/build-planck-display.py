@@ -3136,6 +3136,13 @@ extern struct PlanckAdrenoMetalDiagView native_adreno_metal_diag __attribute__((
 extern struct PlanckAdrenoClientTextView native_adreno_client_text[8] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_mount_fail[12] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_table_switches[8] __attribute__((weak_import));
+extern volatile uint32_t planck_adreno_method_counts[24] __attribute__((weak_import));
+extern volatile uint32_t planck_adreno_handoff_counts[8] __attribute__((weak_import));
+extern volatile uint64_t native_adreno_handoff_fail[6] __attribute__((weak_import));
+extern volatile uint32_t native_adreno_pass_count __attribute__((weak_import));
+extern volatile uint32_t native_adreno_pipe_count __attribute__((weak_import));
+extern char native_adreno_metal_rows[48][96] __attribute__((weak_import));
+extern volatile uint32_t native_adreno_metal_rows_seq __attribute__((weak_import));
 
 extern unsigned long gPhysBase;
 extern unsigned long gPhysSize;
@@ -3162,6 +3169,39 @@ static uint32_t planck_read_user_u32(task_t tk, uint64_t va) {
     if (!ppn) return 0;
     pmap_paddr_t pa = ptoa(ppn) | (pmap_paddr_t)(va & PAGE_MASK);
     return *(const volatile uint32_t *)(uintptr_t)phystokv(pa);
+}
+
+static int planck_read_user_u64(task_t tk, uint64_t va, uint64_t *out) {
+    if (!tk || !va || (va & 7ULL) || !out) return 0;
+    vm_map_t map = get_task_map(tk);
+    if (!map) return 0;
+    pmap_t pm = vm_map_pmap(map);
+    if (!pm) return 0;
+    ppnum_t ppn = pmap_find_phys(pm, (addr64_t)va);
+    if (!ppn) return 0;
+    pmap_paddr_t pa = ptoa(ppn) | (pmap_paddr_t)(va & PAGE_MASK);
+    *out = *(const volatile uint64_t *)(uintptr_t)phystokv(pa);
+    return 1;
+}
+
+static void planck_print_gpu_methods(const char *tag) {
+    if (&native_adreno_metal_diag == NULL) return;
+    printf("%s: m1..18=[%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u] ho=[%u,%u,%u,%u] hofail=%llu(0x%llx) notes=%u/%u\n",
+           tag,
+           planck_adreno_method_counts[1], planck_adreno_method_counts[2],
+           planck_adreno_method_counts[3], planck_adreno_method_counts[4],
+           planck_adreno_method_counts[5], planck_adreno_method_counts[6],
+           planck_adreno_method_counts[7], planck_adreno_method_counts[8],
+           planck_adreno_method_counts[9], planck_adreno_method_counts[10],
+           planck_adreno_method_counts[11], planck_adreno_method_counts[12],
+           planck_adreno_method_counts[13], planck_adreno_method_counts[14],
+           planck_adreno_method_counts[15], planck_adreno_method_counts[16],
+           planck_adreno_method_counts[17], planck_adreno_method_counts[18],
+           planck_adreno_handoff_counts[0], planck_adreno_handoff_counts[1],
+           planck_adreno_handoff_counts[2], planck_adreno_handoff_counts[3],
+           (unsigned long long)native_adreno_handoff_fail[0],
+           (unsigned long long)native_adreno_handoff_fail[5],
+           native_adreno_pass_count, native_adreno_pipe_count);
 }
 
 struct proc; typedef struct proc *proc_t;
@@ -3312,6 +3352,51 @@ static int planck_proc_inspect(proc_t p, void *arg) {
     return PROC_RETURNED;
 }
 
+void planck_log_exit_detail(void *proc_ptr, int rv) {
+    proc_t p = (proc_t)proc_ptr;
+    const char *name = p ? proc_best_name(p) : "?";
+    int pid = p ? proc_pid(p) : 0;
+    task_t tk = p ? proc_task(p) : NULL;
+    thread_t cur = current_thread();
+    uint64_t upc = 0, ulr = 0, ufp = 0, x0 = 0, x1 = 0, x2 = 0, x3 = 0;
+    unsigned slide = tk ? tk->task_shared_region_slide : 0;
+    uint64_t ubt[8] = {0};
+    unsigned nbt = 0;
+    if (cur && cur->machine.upcb) {
+        upc = (uint64_t)get_saved_state_pc(cur->machine.upcb);
+        ulr = (uint64_t)get_saved_state_lr(cur->machine.upcb);
+        ufp = (uint64_t)get_saved_state_reg(cur->machine.upcb, 29);
+        x0 = (uint64_t)get_saved_state_reg(cur->machine.upcb, 0);
+        x1 = (uint64_t)get_saved_state_reg(cur->machine.upcb, 1);
+        x2 = (uint64_t)get_saved_state_reg(cur->machine.upcb, 2);
+        x3 = (uint64_t)get_saved_state_reg(cur->machine.upcb, 3);
+        uint64_t fp = ufp;
+        for (unsigned bi = 0; bi < 8 && tk; ++bi) {
+            if (fp < 0x100000000ULL || (fp & 7ULL)) break;
+            uint64_t next_fp = 0, lr = 0;
+            if (!planck_read_user_u64(tk, fp, &next_fp) ||
+                !planck_read_user_u64(tk, fp + 8ULL, &lr)) break;
+            ubt[nbt++] = lr;
+            if (next_fp <= fp || (next_fp - fp) > 0x100000ULL) break;
+            fp = next_fp;
+        }
+    }
+    printf("PlanckExitDetail: %s[%d] rv=0x%x slide=0x%x tid=%llu upc=%llx ulr=%llx ufp=%llx x0=%llx x1=%llx x2=%llx x3=%llx\n",
+           name ? name : "?", pid, rv, slide,
+           cur ? (unsigned long long)cur->thread_id : 0ULL,
+           (unsigned long long)upc, (unsigned long long)ulr, (unsigned long long)ufp,
+           (unsigned long long)x0, (unsigned long long)x1,
+           (unsigned long long)x2, (unsigned long long)x3);
+    if (nbt > 0) {
+        printf("PlanckExitBT:");
+        for (unsigned bi = 0; bi < nbt; ++bi) {
+            printf(" %llx", (unsigned long long)ubt[bi]);
+        }
+        printf("\n");
+    }
+    planck_print_gpu_methods("PlanckExitGpu");
+}
+
 void planck_dump_thread(void *tptr) {
     thread_t t = (thread_t)tptr;
     if (!t) return;
@@ -3453,6 +3538,14 @@ void planck_proc_dump(void) {
                         if (native_adreno_client_text[ci].name[0]) {
                             printf("PlanckMetalCli[%u]: %s -> %.63s\n", ci,
                                    native_adreno_client_text[ci].name, native_adreno_client_text[ci].text);
+                        }
+                    }
+                }
+                planck_print_gpu_methods("PlanckMetalOps");
+                if (&native_adreno_metal_rows_seq != NULL && native_adreno_metal_rows_seq > 0) {
+                    for (unsigned ri = 0; ri < 48; ++ri) {
+                        if (native_adreno_metal_rows[ri][0]) {
+                            printf("PlanckMetalRow[%u]: %.95s\n", ri, native_adreno_metal_rows[ri]);
                         }
                     }
                 }

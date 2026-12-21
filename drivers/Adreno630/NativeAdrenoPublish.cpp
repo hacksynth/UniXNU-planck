@@ -807,11 +807,31 @@ static IOReturn boundaryRecord(NativeAdrenoVm *vm,const NativeAdrenoAbiNote &not
     __atomic_store_n(&native_adreno_boundary_count,n+1,__ATOMIC_RELEASE);
     return kIOReturnSuccess;
 }
+extern "C" {
+volatile uint32_t planck_adreno_method_counts[24];
+volatile uint32_t planck_adreno_handoff_counts[8];
+}
 IOReturn AGXDeviceUserClient::run(uint32_t method,const void *input,size_t input_size,void *output,size_t output_size)
 {
     uint64_t lockClock[LockClockWords]={};
     const uint64_t entered=mach_absolute_time();
     const IOReturn status=runTimed(method,input,input_size,output,output_size,lockClock);
+    if(!kernel_) {
+        if(method<24) {
+            __atomic_fetch_add(&planck_adreno_method_counts[method],1u,__ATOMIC_RELAXED);
+        } else if(method>=NativeAdrenoHandoffBase && method<=NativeAdrenoHandoffLast) {
+            const uint32_t hop=method-NativeAdrenoHandoffBase;
+            if(hop<8)__atomic_fetch_add(&planck_adreno_handoff_counts[hop],1u,__ATOMIC_RELAXED);
+        }
+        if(status!=kIOReturnSuccess) {
+            static uint32_t fail_logs;
+            if(fail_logs<32) {
+                ++fail_logs;
+                IOLog("PlanckMetal: CALLFAIL proc=%s m=%u rc=0x%x in=%zu out=%zu\n",
+                      name_,method,(unsigned)status,input_size,output_size);
+            }
+        }
+    }
     if(NativeAdrenoCallRec *ring=native_adreno_call_ring) {
         const uint32_t held=microseconds(0,lockClock[LockHeld])/16;
         const uint32_t n=__atomic_fetch_add(&native_adreno_call_count,1,__ATOMIC_RELAXED);
