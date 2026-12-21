@@ -208,10 +208,35 @@ extern "C" void planck_draw_dot_at(uint32_t x0, uint32_t argb);
 static inline void planck_draw_dot(uint32_t argb) { planck_draw_dot_at(8, argb); }
 static inline void planck_draw_dot2(uint32_t argb) { planck_draw_dot_at(28, argb); }
 
+static uint8_t g_bounce_pool[4][kDataBufBytes] __attribute__((aligned(4096)));
+static volatile uint32_t g_bounce_used = 0;
+
+static uint8_t *alloc_bounce_buf(size_t cap, int *pool_idx) {
+    *pool_idx = -1;
+    if (cap <= kDataBufBytes) {
+        for (int i = 0; i < 4; ++i) {
+            uint32_t bit = 1u << i;
+            if ((__atomic_fetch_or(&g_bounce_used, bit, __ATOMIC_ACQ_REL) & bit) == 0) {
+                *pool_idx = i;
+                return g_bounce_pool[i];
+            }
+        }
+    }
+    return static_cast<uint8_t *>(IOMallocData(cap));
+}
+
+static void free_bounce_buf(uint8_t *buf, size_t cap, int pool_idx) {
+    if (pool_idx >= 0) {
+        __atomic_fetch_and(&g_bounce_used, ~(1u << pool_idx), __ATOMIC_RELEASE);
+    } else if (buf) {
+        IOFreeData(buf, cap);
+    }
+}
+
 static bool poll_event(XhciState *x, uint32_t want_type, Trb *out, uint32_t timeout_ms) {
     uint64_t deadline = 0;
     clock_interval_to_deadline(timeout_ms, kMillisecondScale, &deadline);
-    uint32_t skipped = 0, last_type = 0;
+    uint32_t skipped = 0, last_type = 0, polls = 0;
     for (;;) {
         Trb *e = &x->evt_v[x->evt_deq];
         dcache_civac(e, sizeof(Trb));
@@ -233,7 +258,7 @@ static bool poll_event(XhciState *x, uint32_t want_type, Trb *out, uint32_t time
             skipped++;
             last_type = type;
         }
-        if (mach_absolute_time() >= deadline) {
+        if ((++polls & 63u) == 0 && mach_absolute_time() >= deadline) {
             planck_screen_muted = 0;
             planck_draw_dot(0xffff0000u);
             printf("PlanckXhciBlock: poll_event timeout want=%u skip=%u last=%u sts=0x%08x p1=0x%08x deq=%u cyc=%u ectrl=0x%08x\n",
@@ -937,11 +962,12 @@ static void planck_bootlog_flusher(void *, wait_result_t) {
     for (;;) {
         IOSleep(1000);
         ++secs;
+        bool on_sec = true;
         planck_hb_secs = secs;
         planck_hb_last_abs = mach_absolute_time();
         uint32_t alive_col = (secs & 1u) ? 0xff00ff00u : 0xff00ffffu;
         planck_draw_dot(alive_col);
-        {
+        if (on_sec) {
             uint64_t now = mach_absolute_time();
             int panic_slot = -1;
             uint32_t panic_age = 0;
@@ -965,8 +991,7 @@ static void planck_bootlog_flusher(void *, wait_result_t) {
                 }
             }
             if (panic_slot >= 0) {
-                if (g_bootlog_gate && g_bootlog_start_lba) {
-                    IOLockLock(g_bootlog_gate);
+                if (g_bootlog_gate && g_bootlog_start_lba && IOLockTryLock(g_bootlog_gate)) {
                     bootlog_flush_locked(true);
                     IOLockUnlock(g_bootlog_gate);
                 }
@@ -977,34 +1002,36 @@ static void planck_bootlog_flusher(void *, wait_result_t) {
                       g_active_io[panic_slot].cnt, g_active_io[panic_slot].done,
                       g_active_io[panic_slot].dir, g_active_io[panic_slot].stage, panic_age);
             }
-        }
-        if ((secs == 185 || secs == 230 || secs == 300 || secs == 420) && &planck_proc_dump) {
-            thread_t pt = nullptr;
-            if (kernel_thread_start(planck_proc_dump_worker, nullptr, &pt) == KERN_SUCCESS) {
-                thread_deallocate(pt);
+            if ((secs == 120 || secs == 210 || secs == 300) && &planck_proc_dump) {
+                thread_t pt = nullptr;
+                if (kernel_thread_start(planck_proc_dump_worker, nullptr, &pt) == KERN_SUCCESS) {
+                    thread_deallocate(pt);
+                }
+            }
+            if ((secs == 15 || secs == 60 || secs == 120 || secs == 180 ||
+                 secs == 210 || (secs >= 240 && (secs % 60) == 0)) &&
+                &planck_diag_heartbeat) {
+                planck_diag_heartbeat(secs);
             }
         }
-        if ((secs == 15 || secs == 30 || secs == 50 || secs == 75 || secs == 100 ||
-             secs == 130 || secs == 150 || secs == 160 || secs == 170 || secs == 180 ||
-             secs == 190 || secs == 200 || secs == 220 || secs == 240 || secs == 260 ||
-             secs == 280 || (secs >= 300 && (secs % 30) == 0)) &&
-            &planck_diag_heartbeat) {
-            planck_diag_heartbeat(secs);
-        }
-        if (g_bootlog_gate && g_bootlog_start_lba &&
+        if ((secs % 3u) == 0u && g_bootlog_gate && g_bootlog_start_lba &&
             __atomic_load_n(&g_bootlog_len, __ATOMIC_ACQUIRE) > g_bootlog_flushed) {
             planck_hb_in_gate = 1;
-            planck_draw_dot(0xffffff00u);
-            IOLockLock(g_bootlog_gate);
-            planck_gate_phase = 3;
-            planck_draw_dot2(0xff80c0ffu);
-            bootlog_flush_locked(false);
-            planck_gate_phase = 0;
-            planck_draw_dot2(0xff000080u);
-            IOLockUnlock(g_bootlog_gate);
+            if (IOLockTryLock(g_bootlog_gate)) {
+                planck_draw_dot(0xffffff00u);
+                planck_gate_phase = 3;
+                planck_draw_dot2(0xff80c0ffu);
+                bootlog_flush_locked(false);
+                planck_gate_phase = 0;
+                planck_draw_dot2(0xff000080u);
+                IOLockUnlock(g_bootlog_gate);
+                planck_hb_last_abs = mach_absolute_time();
+                planck_draw_dot(alive_col);
+            } else {
+                // USB gate busy: show orange dot instead of blocking flusher/watchdog!
+                planck_draw_dot(0xffff8000u);
+            }
             planck_hb_in_gate = 0;
-            planck_hb_last_abs = mach_absolute_time();
-            planck_draw_dot(alive_col);
         }
     }
 }
@@ -1021,6 +1048,7 @@ extern "C" volatile uint32_t planck_hb_in_gate = 0;
 extern "C" volatile uint32_t planck_gate_phase = 0;
 
 extern "C" void planck_draw_dot_at(uint32_t x0, uint32_t argb) {
+    if (planck_screen_muted) return;
     uint64_t v = native_legacy_gop_virtual;
     uint32_t w = native_legacy_gop_width;
     uint32_t h = native_legacy_gop_height;
@@ -1264,7 +1292,8 @@ public:
                 break;
             }
         }
-        uint8_t *bounce = static_cast<uint8_t *>(IOMallocData(bounce_cap));
+        int bounce_pool_idx = -1;
+        uint8_t *bounce = alloc_bounce_buf(bounce_cap, &bounce_pool_idx);
 
         while (done_blks < count) {
             uint32_t chunk = static_cast<uint32_t>((count - done_blks > max_blks) ? max_blks : (count - done_blks));
@@ -1327,7 +1356,7 @@ public:
         }
         planck_xhci_io_stage = 6;
         if (aslot) aslot->stage = 6;
-        if (bounce) IOFreeData(bounce, bounce_cap);
+        free_bounce_buf(bounce, bounce_cap, bounce_pool_idx);
 
         uint32_t idx = __atomic_add_fetch(&io_log_count, 1u, __ATOMIC_RELAXED);
         planck_xhci_io_count = idx;

@@ -460,75 +460,1335 @@ hid_hdr += '};\nstatic_assert(sizeof(IOHIDDevice)==0xd0,"Original IOHIDDevice si
 (OUT / 'OriginalHidDeviceABI.h').write_text(hid_hdr)
 
 hid_cpp = OUT / 'PlanckHidInput.cpp'
-hid_cpp.write_text(r'''// Virtual IOHIDDevice (Consumer Control Home + Keyboard) published under IOHIDResource for backboardd.
+hid_cpp.write_text(r'''// Virtual IOHIDDevice (Keyboard + Consumer Control + 10-finger Touch Screen)
+// published under IOHIDResource for backboardd, matching kernel IOHIDEventDriver.
 #include "OriginalHidDeviceABI.h"
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOWorkLoop.h>
+#include <IOKit/IOTimerEventSource.h>
+#include <IOKit/pwr_mgt/IOPMPowerSource.h>
+#include <kern/thread.h>
+#include <libkern/c++/OSArray.h>
+#include <libkern/c++/OSDictionary.h>
+#include <libkern/c++/OSIterator.h>
 #include <libkern/c++/OSMetaClass.h>
+#include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSString.h>
 #include <mach/kmod.h>
+#include <pexpert/pexpert.h>
 
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" {
 void planck_hid_static_init(void) __asm__("__GLOBAL__sub_I_PlanckHidInput.cpp");
 int printf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+uintptr_t ml_io_map(uintptr_t phys_addr, size_t size);
+extern volatile uint32_t native_legacy_retirement_calls;
+extern volatile uint32_t native_legacy_swap_validation_calls;
 }
 
+// Report 1: Boot Keyboard + Report 2: Consumer (Menu/Home, Power, Vol+, Vol-) inside Keyboard collection
+// so kernel IOHIDEventDriver matches cleanly with HIDDefaultBehavior=true.
+// Report 3: 10-finger Touch Screen Digitizer (0..32767 normalized coordinates).
+#define PLANCK_FINGER_DESC \
+    0x09,0x22,0xa1,0x02, \
+    0x09,0x42,0x15,0x00,0x25,0x01,0x75,0x01,0x95,0x01,0x81,0x02, \
+    0x09,0x47,0x81,0x02, \
+    0x75,0x06,0x95,0x01,0x81,0x03, \
+    0x09,0x51,0x75,0x08,0x95,0x01,0x15,0x00,0x26,0xff,0x00,0x81,0x02, \
+    0x05,0x01,0x09,0x30,0x15,0x00,0x26,0xff,0x7f,0x75,0x10,0x95,0x01,0x81,0x02, \
+    0x09,0x31,0x81,0x02, \
+    0x05,0x0d,0xc0,
+
 static const uint8_t kPlanckHidReportDescriptor[] = {
-    0x05, 0x0C,       // Usage Page (Consumer)
-    0x09, 0x01,       // Usage (Consumer Control)
-    0xA1, 0x01,       // Collection (Application)
-    0x85, 0x01,       //   Report ID (1)
-    0x15, 0x00,       //   Logical Minimum (0)
-    0x25, 0x01,       //   Logical Maximum (1)
-    0x75, 0x01,       //   Report Size (1)
-    0x95, 0x04,       //   Report Count (4)
-    0x09, 0x40,       //   Usage (Menu / Home)
-    0x09, 0x30,       //   Usage (Power)
-    0x09, 0xE9,       //   Usage (Volume Increment)
-    0x09, 0xEA,       //   Usage (Volume Decrement)
-    0x81, 0x02,       //   Input (Data,Var,Abs)
-    0x75, 0x04,       //   Report Size (4)
-    0x95, 0x01,       //   Report Count (1)
-    0x81, 0x03,       //   Input (Const,Var,Abs)
-    0xC0,             // End Collection
-    0x05, 0x01,       // Usage Page (Generic Desktop)
-    0x09, 0x06,       // Usage (Keyboard)
-    0xA1, 0x01,       // Collection (Application)
-    0x85, 0x02,       //   Report ID (2)
-    0x05, 0x07,       //   Usage Page (Keyboard/Keypad)
-    0x19, 0xE0,       //   Usage Minimum (Left Control)
-    0x29, 0xE7,       //   Usage Maximum (Right GUI)
-    0x15, 0x00,       //   Logical Minimum (0)
-    0x25, 0x01,       //   Logical Maximum (1)
-    0x75, 0x01,       //   Report Size (1)
-    0x95, 0x08,       //   Report Count (8)
-    0x81, 0x02,       //   Input (Data,Var,Abs)
-    0x95, 0x01,       //   Report Count (1)
-    0x75, 0x08,       //   Report Size (8)
-    0x81, 0x01,       //   Input (Const)
-    0x95, 0x06,       //   Report Count (6)
-    0x75, 0x08,       //   Report Size (8)
-    0x15, 0x00,       //   Logical Minimum (0)
-    0x25, 0x65,       //   Logical Maximum (101)
-    0x05, 0x07,       //   Usage Page (Keyboard/Keypad)
-    0x19, 0x00,       //   Usage Minimum (0)
-    0x29, 0x65,       //   Usage Maximum (101)
-    0x81, 0x00,       //   Input (Data,Array)
-    0xC0              // End Collection
+    // Keyboard Application Collection (Usage Page 0x01, Usage 0x06)
+    0x05,0x01,0x09,0x06,0xa1,0x01,
+      0x85,0x01,
+      0x05,0x07,0x19,0xe0,0x29,0xe7,0x15,0x00,0x25,0x01,
+      0x75,0x01,0x95,0x08,0x81,0x02,
+      0x75,0x08,0x95,0x01,0x81,0x03,
+      0x19,0x00,0x29,0x65,0x15,0x00,0x25,0x65,
+      0x75,0x08,0x95,0x06,0x81,0x00,
+      // Report 2: Consumer buttons (bit0=Menu/Home, bit1=Power, bit2=Vol+, bit3=Vol-)
+      0x85,0x02,0x05,0x0c,0x09,0x40,0x09,0x30,0x09,0xe9,0x09,0xea,
+      0x15,0x00,0x25,0x01,
+      0x75,0x01,0x95,0x04,0x81,0x02,
+      0x75,0x04,0x95,0x01,0x81,0x03,
+    0xc0,
+    // Touch Screen Digitizer Application Collection (Usage Page 0x0D, Usage 0x04)
+    0x05,0x0d,0x09,0x04,0xa1,0x01,
+      0x85,0x03,
+      PLANCK_FINGER_DESC PLANCK_FINGER_DESC PLANCK_FINGER_DESC PLANCK_FINGER_DESC PLANCK_FINGER_DESC
+      PLANCK_FINGER_DESC PLANCK_FINGER_DESC PLANCK_FINGER_DESC PLANCK_FINGER_DESC PLANCK_FINGER_DESC
+      0x09,0x54,0x75,0x08,0x95,0x01,0x15,0x00,0x26,0xff,0x00,0x81,0x02,
+    0xc0
 };
+#define PLANCK_TOUCH_FINGERS 10
+
+// Wrap IOHIDEventDriver::dispatchEvent (slot 198 on 21H461 IOHIDFamily-2031.120.4)
+// to stamp kIOHIDDigitizerEventFromEdgeTip (0x800) on contacts starting near a screen edge,
+// which SpringBoard's SBHomeGesturePanGestureRecognizer requires for bottom-edge swipe-up unlock.
+namespace planck_edge {
+enum { kSlots = 256, kDispatch = 198, kGetType = 18, kGetInteger = 23, kSetInteger = 24, kGetFixed = 25, kContacts = 256 };
+enum : uint32_t {
+    kDigitizer = 11,
+    kX = 0xB0000, kY = 0xB0001,
+    kTransType = 0xB0004, kIndex = 0xB0005, kIdentity = 0xB0006,
+    kMask = 0xB0007, kRange = 0xB0008, kTouch = 0xB0009,
+    kDispInt = 0xB0015,
+    kMaskTouch = 2, kFromEdgeTip = 0x800
+};
+// 48 panel pixels on planck 2160x1440 in normalized IOFixed (0..65536) coordinates.
+static const int32_t kEdgeX = 48 * 65536 / 2160;
+static const int32_t kEdgeY = 48 * 65536 / 1440;
+static uintptr_t g_vtable_copy[kSlots];
+static uintptr_t g_original_dispatch = 0;
+static bool g_from_edge[kContacts];
+static volatile uint32_t g_installed = 0;
+static volatile uint32_t g_contacts_begun = 0;
+static volatile uint32_t g_contacts_edge = 0;
+static volatile uint32_t g_dispatch_total = 0;
+static volatile uint32_t g_trace_real = 0;
+static volatile uint32_t g_trace_boot_logs = 0;
+static volatile uint32_t g_trace_real_logs = 0;
+
+template <typename R, typename... A>
+static R vcall(void *object, unsigned slot, A... args) {
+    return reinterpret_cast<R (*)(void *, A...)>((*reinterpret_cast<uintptr_t **>(object))[slot])(object, args...);
+}
+
+static bool mark(void *child) {
+    if (vcall<uint32_t, IOOptionBits>(child, kGetType, 0) != kDigitizer) return false;
+    const uint32_t index = static_cast<uint32_t>(vcall<int32_t, uint32_t, IOOptionBits>(child, kGetInteger, kIndex, 0));
+    if (index >= kContacts) return false;
+    const uint32_t mask = static_cast<uint32_t>(vcall<int32_t, uint32_t, IOOptionBits>(child, kGetInteger, kMask, 0));
+    const bool touch = vcall<int32_t, uint32_t, IOOptionBits>(child, kGetInteger, kTouch, 0) != 0;
+    if ((mask & kMaskTouch) && touch) {
+        const int32_t x = vcall<int32_t, uint32_t, IOOptionBits>(child, kGetFixed, kX, 0);
+        const int32_t y = vcall<int32_t, uint32_t, IOOptionBits>(child, kGetFixed, kY, 0);
+        g_from_edge[index] = (x < kEdgeX || x > 65536 - kEdgeX || y < kEdgeY || y > 65536 - kEdgeY);
+        g_contacts_begun = g_contacts_begun + 1;
+        if (g_from_edge[index]) g_contacts_edge = g_contacts_edge + 1;
+    }
+    const bool edged = g_from_edge[index];
+    if (edged) {
+        vcall<void, uint32_t, int32_t, IOOptionBits>(child, kSetInteger, kMask, static_cast<int32_t>(mask | kFromEdgeTip), 0);
+    }
+    if (!touch && (mask & kMaskTouch)) g_from_edge[index] = false;
+    return edged;
+}
+
+static void dispatch(IOService *self, OSObject *event, IOOptionBits options) {
+    if (event && vcall<uint32_t, IOOptionBits>(event, kGetType, 0) == kDigitizer) {
+        g_dispatch_total = g_dispatch_total + 1;
+        OSArray *children = *reinterpret_cast<OSArray **>(reinterpret_cast<uint8_t *>(event) + 24);
+        unsigned nch = 0;
+        if (children && OSDynamicCast(OSArray, children) && children->getCount()) {
+            nch = children->getCount();
+            bool any = false;
+            for (unsigned i = 0; i < nch; ++i) {
+                OSObject *child = children->getObject(i);
+                if (child && child->metaCast("IOHIDEvent")) any |= mark(child);
+            }
+            if (any) {
+                const uint32_t mask = static_cast<uint32_t>(vcall<int32_t, uint32_t, IOOptionBits>(event, kGetInteger, kMask, 0));
+                vcall<void, uint32_t, int32_t, IOOptionBits>(event, kSetInteger, kMask, static_cast<int32_t>(mask | kFromEdgeTip), 0);
+            }
+        } else if (!children) {
+            mark(event);
+        }
+        bool do_log = false;
+        if (g_trace_real) {
+            if (g_trace_real_logs < 16u) { g_trace_real_logs = g_trace_real_logs + 1; do_log = true; }
+        } else if (g_trace_boot_logs < 4u) {
+            g_trace_boot_logs = g_trace_boot_logs + 1;
+            do_log = true;
+        }
+        if (do_log) {
+            const uint32_t pm = static_cast<uint32_t>(vcall<int32_t, uint32_t, IOOptionBits>(event, kGetInteger, kMask, 0));
+            const int32_t pr = vcall<int32_t, uint32_t, IOOptionBits>(event, kGetInteger, kRange, 0);
+            const int32_t pt = vcall<int32_t, uint32_t, IOOptionBits>(event, kGetInteger, kTouch, 0);
+            const int32_t ptt = vcall<int32_t, uint32_t, IOOptionBits>(event, kGetInteger, kTransType, 0);
+            const int32_t pdi = vcall<int32_t, uint32_t, IOOptionBits>(event, kGetInteger, kDispInt, 0);
+            printf("PlanckEdge: #%u nch=%u p(m=0x%x r=%d t=%d tt=%d di=%d)",
+                   g_dispatch_total, nch, pm, pr, pt, ptt, pdi);
+            if (children && OSDynamicCast(OSArray, children)) {
+                unsigned show = nch < 3u ? nch : 3u;
+                for (unsigned i = 0; i < show; ++i) {
+                    OSObject *ch = children->getObject(i);
+                    if (!ch || !ch->metaCast("IOHIDEvent")) continue;
+                    const uint32_t ct = vcall<uint32_t, IOOptionBits>(ch, kGetType, 0);
+                    if (ct != kDigitizer) {
+                        printf(" c%u(type=%u)", i, ct);
+                        continue;
+                    }
+                    const uint32_t ci = static_cast<uint32_t>(vcall<int32_t, uint32_t, IOOptionBits>(ch, kGetInteger, kIndex, 0));
+                    const uint32_t cm = static_cast<uint32_t>(vcall<int32_t, uint32_t, IOOptionBits>(ch, kGetInteger, kMask, 0));
+                    const int32_t cr = vcall<int32_t, uint32_t, IOOptionBits>(ch, kGetInteger, kRange, 0);
+                    const int32_t cto = vcall<int32_t, uint32_t, IOOptionBits>(ch, kGetInteger, kTouch, 0);
+                    const int32_t ctt = vcall<int32_t, uint32_t, IOOptionBits>(ch, kGetInteger, kTransType, 0);
+                    const int32_t cx = vcall<int32_t, uint32_t, IOOptionBits>(ch, kGetFixed, kX, 0);
+                    const int32_t cy = vcall<int32_t, uint32_t, IOOptionBits>(ch, kGetFixed, kY, 0);
+                    printf(" c%u(idx=%u m=0x%x r=%d t=%d tt=%d xy=%d,%d)", i, ci, cm, cr, cto, ctt, cx, cy);
+                }
+            }
+            printf("\n");
+        }
+    }
+    reinterpret_cast<void (*)(IOService *, OSObject *, IOOptionBits)>(g_original_dispatch)(self, event, options);
+}
+
+static void install(IORegistryEntry *driver) {
+    if (g_original_dispatch || !driver) return;
+    uintptr_t *table = *reinterpret_cast<uintptr_t **>(driver);
+    memcpy(g_vtable_copy, table, kSlots * sizeof(uintptr_t));
+    g_original_dispatch = g_vtable_copy[kDispatch];
+    g_vtable_copy[kDispatch] = reinterpret_cast<uintptr_t>(&dispatch);
+    __asm__ volatile("dmb ish" ::: "memory");
+    *reinterpret_cast<uintptr_t **>(driver) = g_vtable_copy;
+    g_installed = 1;
+}
+} // namespace planck_edge
+
+// SDM850 (HUAWEI MateBook E 2019 / planck) QUPv3 SE5 (i2c5 @ 0x00894000) polled FIFO
+// I2C-HID touchscreen driver (hid@5d, hid-descr-addr=0x0001, TLMM EAST GPIO 125 active-low INT).
+namespace planck_touch {
+static constexpr uint8_t kI2cAddr = 0x5d;
+static constexpr uint16_t kHidDescReg = 0x0001;
+
+// GENI SE5 register offsets
+static constexpr uint32_t kGeniForceDefault = 0x020;
+static constexpr uint32_t kGeniOutputCtrl   = 0x024;
+static constexpr uint32_t kGeniCgcCtrl      = 0x028;
+static constexpr uint32_t kGeniStatus       = 0x040;
+static constexpr uint32_t kGeniSerMClkCfg   = 0x048;
+static constexpr uint32_t kGeniFwRevRo      = 0x068;
+static constexpr uint32_t kGeniClkSel       = 0x07c;
+static constexpr uint32_t kGeniByteGran     = 0x254;
+static constexpr uint32_t kGeniDmaModeEn    = 0x258;
+static constexpr uint32_t kGeniTxPack0      = 0x260;
+static constexpr uint32_t kGeniTxPack1      = 0x264;
+static constexpr uint32_t kI2cTxLen         = 0x26c;
+static constexpr uint32_t kI2cRxLen         = 0x270;
+static constexpr uint32_t kI2cSclCounters   = 0x278;
+static constexpr uint32_t kGeniRxPack0      = 0x284;
+static constexpr uint32_t kGeniRxPack1      = 0x288;
+static constexpr uint32_t kGeniMCmd0        = 0x600;
+static constexpr uint32_t kGeniMCmdCtrl     = 0x604;
+static constexpr uint32_t kGeniMIrqStatus   = 0x610;
+static constexpr uint32_t kGeniMIrqEn       = 0x614;
+static constexpr uint32_t kGeniMIrqClear    = 0x618;
+static constexpr uint32_t kGeniTxFifo       = 0x700;
+static constexpr uint32_t kGeniRxFifo       = 0x780;
+static constexpr uint32_t kGeniTxFifoStat   = 0x800;
+static constexpr uint32_t kGeniRxFifoStat   = 0x804;
+static constexpr uint32_t kGeniTxWm         = 0x80c;
+static constexpr uint32_t kGeniRxWm         = 0x810;
+static constexpr uint32_t kGeniRxRfrWm      = 0x814;
+static constexpr uint32_t kGeniIos          = 0x908;
+static constexpr uint32_t kGeniGsiEvEn      = 0xe18;
+static constexpr uint32_t kGeniIrqEn        = 0xe1c;
+
+static constexpr uint32_t kMIrqDone     = (1u << 0);
+static constexpr uint32_t kMIrqCancel   = (1u << 4);
+static constexpr uint32_t kMIrqAbort    = (1u << 5);
+static constexpr uint32_t kMIrqErrMask  = (1u << 1) | (1u << 2) | (1u << 3) | (1u << 10) | (1u << 12) | (1u << 13);
+
+struct FingerField {
+    uint16_t tip_bit, tip_size;
+    uint16_t id_bit, id_size;
+    uint16_t x_bit, x_size;
+    uint16_t y_bit, y_size;
+    int32_t x_min, x_max;
+    int32_t y_min, y_max;
+};
+
+struct ParsedLayout {
+    bool valid;
+    bool has_rid;
+    uint8_t touch_rid;
+    uint8_t num_slots;
+    uint16_t cc_bit, cc_size;
+    uint8_t mode_rid;
+    uint16_t mode_bit, mode_size, mode_total_bits;
+    uint8_t sw_rid;
+    uint16_t sw_bit, sw_size, btn_sw_bit, btn_sw_size, sw_total_bits;
+    FingerField slots[PLANCK_TOUCH_FINGERS];
+};
+
+static uintptr_t g_se = 0;
+static uintptr_t g_gpio125 = 0;
+static bool g_ready = false;
+static uint16_t g_max_in_len = 0;
+static uint32_t g_rot = 0;
+static uint32_t g_ev_count = 0;
+static uint32_t g_i2c_err_count = 0;
+static uint32_t g_poll_count = 0;
+static uint32_t g_int_count = 0;
+static uint32_t g_raw_count = 0;
+static uint32_t g_stat_prints = 0;
+static ParsedLayout g_layout;
+static uint8_t g_rdesc[2048];
+static uint8_t g_pkt[512];
+
+// Multi-packet hybrid frame accumulator
+static uint8_t g_expect_contacts = 0;
+static uint8_t g_accum_slots = 0;
+static uint8_t g_accum_down = 0;
+static int g_accum_ids[PLANCK_TOUCH_FINGERS];
+static uint16_t g_accum_x[PLANCK_TOUCH_FINGERS];
+static uint16_t g_accum_y[PLANCK_TOUCH_FINGERS];
+
+static inline uint32_t rd32(uintptr_t addr) {
+    uint32_t v = *reinterpret_cast<volatile uint32_t *>(addr);
+    __asm__ volatile("dmb ld" ::: "memory");
+    return v;
+}
+static inline void wr32(uintptr_t addr, uint32_t val) {
+    __asm__ volatile("dmb st" ::: "memory");
+    *reinterpret_cast<volatile uint32_t *>(addr) = val;
+}
+static inline uint64_t now_ticks(void) {
+    uint64_t v;
+    __asm__ volatile("isb\n\tmrs %0, cntpct_el0" : "=r"(v));
+    return v;
+}
+static inline uint64_t tick_freq(void) {
+    uint64_t f;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f));
+    return f ? f : 19200000ULL;
+}
+static void spin_us(uint32_t us) {
+    uint64_t start = now_ticks();
+    uint64_t delta = (tick_freq() * us) / 1000000ULL;
+    while (now_ticks() - start < delta) {
+        __asm__ volatile("yield");
+    }
+}
+static bool int_asserted(void) {
+    return g_gpio125 && ((rd32(g_gpio125 + 4) & 1u) == 0u);
+}
+
+static void geni_cancel(void) {
+    wr32(g_se + kGeniTxWm, 0u);
+    wr32(g_se + kGeniMCmdCtrl, 4u); // M_GENI_CMD_CANCEL
+    uint64_t dl = now_ticks() + (tick_freq() * 10ULL) / 1000ULL;
+    while (now_ticks() < dl) {
+        uint32_t st = rd32(g_se + kGeniMIrqStatus);
+        if (st & (kMIrqCancel | kMIrqDone)) {
+            wr32(g_se + kGeniMIrqClear, st);
+            return;
+        }
+        __asm__ volatile("yield");
+    }
+    wr32(g_se + kGeniMCmdCtrl, 2u); // M_GENI_CMD_ABORT
+    dl = now_ticks() + (tick_freq() * 10ULL) / 1000ULL;
+    while (now_ticks() < dl) {
+        uint32_t st = rd32(g_se + kGeniMIrqStatus);
+        if (st & kMIrqAbort) {
+            wr32(g_se + kGeniMIrqClear, st);
+            return;
+        }
+        __asm__ volatile("yield");
+    }
+    wr32(g_se + kGeniMIrqClear, 0xffffffffu);
+}
+
+static int geni_tx(uint8_t addr, const uint8_t *buf, uint32_t len, bool stretch) {
+    wr32(g_se + kGeniMIrqClear, 0xffffffffu);
+    wr32(g_se + kI2cTxLen, len);
+    uint32_t m_param = (static_cast<uint32_t>(addr & 0x7fu) << 9) | (stretch ? 4u : 0u);
+    wr32(g_se + kGeniMCmd0, (1u << 27) | m_param); // I2C_WRITE
+
+    uint32_t sent = 0;
+    uint64_t dl = now_ticks() + (tick_freq() * 30ULL) / 1000ULL;
+    while (now_ticks() < dl) {
+        while (sent < len && (rd32(g_se + kGeniTxFifoStat) & 0xfffffffu) < 12u) {
+            uint32_t w = 0;
+            for (uint32_t p = 0; p < 4 && sent < len; ++p) {
+                w |= static_cast<uint32_t>(buf[sent++]) << (p * 8);
+            }
+            wr32(g_se + kGeniTxFifo, w);
+        }
+        uint32_t st = rd32(g_se + kGeniMIrqStatus);
+        if (st) wr32(g_se + kGeniMIrqClear, st);
+        if (st & kMIrqErrMask) {
+            geni_cancel();
+            return -static_cast<int>(st);
+        }
+        if (st & kMIrqDone) {
+            return 0;
+        }
+        __asm__ volatile("yield");
+    }
+    geni_cancel();
+    return -1;
+}
+
+static int geni_rx(uint8_t addr, uint8_t *out, uint32_t len) {
+    wr32(g_se + kGeniMIrqClear, 0xffffffffu);
+    wr32(g_se + kI2cRxLen, len);
+    uint32_t m_param = static_cast<uint32_t>(addr & 0x7fu) << 9;
+    wr32(g_se + kGeniMCmd0, (2u << 27) | m_param); // I2C_READ
+
+    uint32_t got = 0;
+    uint64_t dl = now_ticks() + (tick_freq() * 60ULL) / 1000ULL;
+    while (now_ticks() < dl) {
+        uint32_t rxc = rd32(g_se + kGeniRxFifoStat) & 0x1ffffffu;
+        if (rxc > 16u) rxc = 16u;
+        while (rxc--) {
+            uint32_t w = rd32(g_se + kGeniRxFifo);
+            for (uint32_t p = 0; p < 4 && got < len; ++p) {
+                out[got++] = static_cast<uint8_t>(w & 0xffu);
+                w >>= 8;
+            }
+        }
+        uint32_t st = rd32(g_se + kGeniMIrqStatus);
+        if (st) wr32(g_se + kGeniMIrqClear, st);
+        if (st & kMIrqErrMask) {
+            geni_cancel();
+            return -static_cast<int>(st);
+        }
+        if (st & kMIrqDone) {
+            // Drain any remaining bytes in RX FIFO.
+            rxc = rd32(g_se + kGeniRxFifoStat) & 0x1ffffffu;
+            if (rxc > 16u) rxc = 16u;
+            while (rxc--) {
+                uint32_t w = rd32(g_se + kGeniRxFifo);
+                for (uint32_t p = 0; p < 4 && got < len; ++p) {
+                    out[got++] = static_cast<uint8_t>(w & 0xffu);
+                    w >>= 8;
+                }
+            }
+            return (got == len) ? 0 : -2;
+        }
+        __asm__ volatile("yield");
+    }
+    geni_cancel();
+    return -1;
+}
+
+static int i2c_write_read(uint8_t addr, const uint8_t *tx, uint32_t tx_len, uint8_t *rx, uint32_t rx_len) {
+    int rc = geni_tx(addr, tx, tx_len, true);
+    if (rc != 0) return rc;
+    return geni_rx(addr, rx, rx_len);
+}
+
+static uint32_t extract_bits(const uint8_t *data, uint32_t byte_len, uint16_t bit_off, uint16_t bit_len) {
+    if (!bit_len || bit_len > 32) return 0;
+    uint32_t v = 0;
+    for (uint16_t i = 0; i < bit_len; ++i) {
+        uint32_t b = static_cast<uint32_t>(bit_off + i);
+        uint32_t bi = b >> 3;
+        if (bi >= byte_len) break;
+        if ((data[bi] >> (b & 7u)) & 1u) v |= (1u << i);
+    }
+    return v;
+}
+
+static int32_t sign_extend(uint32_t val, uint8_t bytes) {
+    if (bytes == 1) return static_cast<int8_t>(val);
+    if (bytes == 2) return static_cast<int16_t>(val);
+    return static_cast<int32_t>(val);
+}
+
+// Parse standard HID Report Descriptor to locate Touch Screen (0x0D/0x04) finger bitfields.
+static bool parse_rdesc(const uint8_t *desc, uint16_t len, ParsedLayout *out) {
+    memset(out, 0, sizeof(*out));
+    struct GlobalState {
+        uint32_t usage_page;
+        int32_t log_min;
+        int32_t log_max;
+        uint32_t rep_size;
+        uint32_t rep_count;
+        uint8_t rep_id;
+    };
+    GlobalState g = {};
+    GlobalState gstack[4] = {};
+    unsigned gsp = 0;
+
+    uint32_t usages[32];
+    unsigned n_usages = 0;
+    uint32_t u_min = 0, u_max = 0;
+    bool has_range = false;
+
+    int depth = 0;
+    int ts_depth = -1;
+    int finger_depth = -1;
+    uint16_t bit_off_by_rid[256];
+    uint16_t feat_bit_by_rid[256];
+    memset(bit_off_by_rid, 0, sizeof(bit_off_by_rid));
+    memset(feat_bit_by_rid, 0, sizeof(feat_bit_by_rid));
+
+    FingerField cur_f = {};
+    bool cur_f_active = false;
+
+    uint16_t pos = 0;
+    while (pos < len) {
+        uint8_t hdr = desc[pos++];
+        if (hdr == 0xfe) { // Long item
+            if (pos + 2 > len) break;
+            uint8_t dsz = desc[pos];
+            pos = static_cast<uint16_t>(pos + 2 + dsz);
+            continue;
+        }
+        uint8_t sz = hdr & 3u;
+        if (sz == 3u) sz = 4u;
+        uint8_t type = (hdr >> 2) & 3u;
+        uint8_t tag = (hdr >> 4) & 0xfu;
+        if (pos + sz > len) break;
+        uint32_t uval = 0;
+        for (uint8_t k = 0; k < sz; ++k) uval |= static_cast<uint32_t>(desc[pos + k]) << (k * 8);
+        int32_t sval = sign_extend(uval, sz);
+        pos = static_cast<uint16_t>(pos + sz);
+
+        if (type == 1) { // Global
+            switch (tag) {
+                case 0: g.usage_page = uval; break;
+                case 1: g.log_min = sval; break;
+                case 2: g.log_max = (sval < g.log_min) ? static_cast<int32_t>(uval) : sval; break;
+                case 7: g.rep_size = uval; break;
+                case 8: g.rep_id = static_cast<uint8_t>(uval & 0xffu); out->has_rid = true; break;
+                case 9: g.rep_count = uval; break;
+                case 10: if (gsp < 4) gstack[gsp++] = g; break;
+                case 11: if (gsp > 0) g = gstack[--gsp]; break;
+                default: break;
+            }
+        } else if (type == 2) { // Local
+            switch (tag) {
+                case 0: {
+                    uint32_t full = (sz == 4) ? uval : ((g.usage_page << 16) | (uval & 0xffffu));
+                    if (n_usages < 32) usages[n_usages++] = full;
+                    break;
+                }
+                case 1:
+                    u_min = (sz == 4) ? uval : ((g.usage_page << 16) | (uval & 0xffffu));
+                    has_range = true;
+                    break;
+                case 2:
+                    u_max = (sz == 4) ? uval : ((g.usage_page << 16) | (uval & 0xffffu));
+                    has_range = true;
+                    break;
+                default: break;
+            }
+        } else if (type == 0) { // Main
+            if (tag == 10) { // Collection
+                uint32_t cu = n_usages ? usages[0] : (has_range ? u_min : 0u);
+                uint16_t cup = static_cast<uint16_t>(cu >> 16);
+                uint16_t cuid = static_cast<uint16_t>(cu & 0xffffu);
+                depth++;
+                if (ts_depth < 0 && uval == 1u && cup == 0x0du && cuid == 0x04u) {
+                    ts_depth = depth;
+                } else if (ts_depth > 0 && finger_depth < 0 && cup == 0x0du && cuid == 0x22u) {
+                    finger_depth = depth;
+                    memset(&cur_f, 0, sizeof(cur_f));
+                    cur_f_active = true;
+                }
+            } else if (tag == 12) { // End Collection
+                if (depth == finger_depth && cur_f_active) {
+                    if (cur_f.x_size > 0 && cur_f.y_size > 0 && out->num_slots < PLANCK_TOUCH_FINGERS) {
+                        out->slots[out->num_slots++] = cur_f;
+                    }
+                    cur_f_active = false;
+                    finger_depth = -1;
+                }
+                if (depth == ts_depth) {
+                    ts_depth = -1;
+                }
+                if (depth > 0) depth--;
+            } else if (tag == 8) { // Input
+                uint16_t boff = bit_off_by_rid[g.rep_id];
+                bool is_data = (uval & 1u) == 0u;
+                if (ts_depth > 0 && is_data && g.rep_size > 0 && g.rep_count > 0) {
+                    if (out->touch_rid == 0 && out->has_rid && (finger_depth > 0 || (n_usages && usages[0] == 0x000d0054u))) {
+                        out->touch_rid = g.rep_id;
+                    }
+                    if (!out->has_rid || g.rep_id == out->touch_rid) {
+                        for (uint32_t i = 0; i < g.rep_count; ++i) {
+                            uint32_t fu = 0;
+                            if (has_range) {
+                                fu = u_min + i;
+                                if (fu > u_max) fu = u_max;
+                            } else if (n_usages > 0) {
+                                fu = usages[(i < n_usages) ? i : (n_usages - 1)];
+                            }
+                            uint16_t fup = static_cast<uint16_t>(fu >> 16);
+                            uint16_t fuid = static_cast<uint16_t>(fu & 0xffffu);
+                            uint16_t cur_bit = static_cast<uint16_t>(boff + i * g.rep_size);
+                            if (cur_f_active) {
+                                if (fup == 0x0du && fuid == 0x42u && !cur_f.tip_size) {
+                                    cur_f.tip_bit = cur_bit; cur_f.tip_size = static_cast<uint16_t>(g.rep_size);
+                                } else if (fup == 0x0du && fuid == 0x51u && !cur_f.id_size) {
+                                    cur_f.id_bit = cur_bit; cur_f.id_size = static_cast<uint16_t>(g.rep_size);
+                                } else if (fup == 0x01u && fuid == 0x30u && !cur_f.x_size) {
+                                    cur_f.x_bit = cur_bit; cur_f.x_size = static_cast<uint16_t>(g.rep_size);
+                                    cur_f.x_min = g.log_min; cur_f.x_max = g.log_max;
+                                } else if (fup == 0x01u && fuid == 0x31u && !cur_f.y_size) {
+                                    cur_f.y_bit = cur_bit; cur_f.y_size = static_cast<uint16_t>(g.rep_size);
+                                    cur_f.y_min = g.log_min; cur_f.y_max = g.log_max;
+                                }
+                            }
+                            if (fup == 0x0du && fuid == 0x54u && !out->cc_size) {
+                                out->cc_bit = cur_bit; out->cc_size = static_cast<uint16_t>(g.rep_size);
+                            }
+                        }
+                    }
+                }
+                bit_off_by_rid[g.rep_id] = static_cast<uint16_t>(boff + g.rep_size * g.rep_count);
+            } else if (tag == 11) { // Feature
+                uint16_t fboff = feat_bit_by_rid[g.rep_id];
+                bool is_data = (uval & 1u) == 0u;
+                if (is_data && g.rep_size > 0 && g.rep_count > 0) {
+                    for (uint32_t i = 0; i < g.rep_count; ++i) {
+                        uint32_t fu = 0;
+                        if (has_range) {
+                            fu = u_min + i;
+                            if (fu > u_max) fu = u_max;
+                        } else if (n_usages > 0) {
+                            fu = usages[(i < n_usages) ? i : (n_usages - 1)];
+                        }
+                        uint16_t fup = static_cast<uint16_t>(fu >> 16);
+                        uint16_t fuid = static_cast<uint16_t>(fu & 0xffffu);
+                        uint16_t cur_bit = static_cast<uint16_t>(fboff + i * g.rep_size);
+                        if (fup == 0x0du && fuid == 0x52u && !out->mode_size) {
+                            out->mode_rid = g.rep_id;
+                            out->mode_bit = cur_bit;
+                            out->mode_size = static_cast<uint16_t>(g.rep_size);
+                        } else if (fup == 0x0du && fuid == 0x57u && !out->sw_size) {
+                            out->sw_rid = g.rep_id;
+                            out->sw_bit = cur_bit;
+                            out->sw_size = static_cast<uint16_t>(g.rep_size);
+                        } else if (fup == 0x0du && fuid == 0x58u && !out->btn_sw_size) {
+                            out->btn_sw_bit = cur_bit;
+                            out->btn_sw_size = static_cast<uint16_t>(g.rep_size);
+                        }
+                    }
+                }
+                feat_bit_by_rid[g.rep_id] = static_cast<uint16_t>(fboff + g.rep_size * g.rep_count);
+            }
+            // Clear local state after every Main item.
+            n_usages = 0;
+            u_min = u_max = 0;
+            has_range = false;
+        }
+    }
+    if (out->mode_size) out->mode_total_bits = feat_bit_by_rid[out->mode_rid];
+    if (out->sw_size) out->sw_total_bits = feat_bit_by_rid[out->sw_rid];
+    out->valid = (out->num_slots > 0 && out->slots[0].x_max > out->slots[0].x_min && out->slots[0].y_max > out->slots[0].y_min);
+    return out->valid;
+}
+
+static void set_bits(uint8_t *buf, uint16_t byte_cap, uint16_t bit_off, uint16_t bit_len, uint32_t val) {
+    for (uint16_t i = 0; i < bit_len && i < 32; ++i) {
+        uint16_t b = static_cast<uint16_t>(bit_off + i);
+        uint16_t bi = b >> 3;
+        if (bi >= byte_cap) break;
+        if ((val >> i) & 1u) buf[bi] |= static_cast<uint8_t>(1u << (b & 7u));
+        else buf[bi] &= static_cast<uint8_t>(~(1u << (b & 7u)));
+    }
+}
+
+static int i2c_hid_set_feature(uint16_t cmd_reg, uint16_t data_reg, uint8_t rid, const uint8_t *payload, uint16_t plen) {
+    uint8_t buf[64];
+    if (plen > 48) return -1;
+    uint32_t n = 0;
+    buf[n++] = static_cast<uint8_t>(cmd_reg & 0xffu);
+    buf[n++] = static_cast<uint8_t>(cmd_reg >> 8);
+    if (rid < 0x0fu) {
+        buf[n++] = static_cast<uint8_t>((0x03u << 4) | rid); // report_type=Feature(3)
+        buf[n++] = 0x03u; // I2C_HID_OPCODE_SET_REPORT
+    } else {
+        buf[n++] = static_cast<uint8_t>((0x03u << 4) | 0x0fu);
+        buf[n++] = 0x03u;
+        buf[n++] = rid;
+    }
+    buf[n++] = static_cast<uint8_t>(data_reg & 0xffu);
+    buf[n++] = static_cast<uint8_t>(data_reg >> 8);
+    uint16_t rep_total = static_cast<uint16_t>(2u + (rid ? 1u : 0u) + plen);
+    buf[n++] = static_cast<uint8_t>(rep_total & 0xffu);
+    buf[n++] = static_cast<uint8_t>(rep_total >> 8);
+    if (rid) buf[n++] = rid;
+    for (uint16_t i = 0; i < plen; ++i) buf[n++] = payload[i];
+    return geni_tx(kI2cAddr, buf, n, false);
+}
+
+static uint16_t norm_coord(int32_t val, int32_t lo, int32_t hi) {
+    if (hi <= lo) return 0;
+    if (val < lo) val = lo;
+    if (val > hi) val = hi;
+    return static_cast<uint16_t>((static_cast<int64_t>(val - lo) * 32767LL) / static_cast<int64_t>(hi - lo));
+}
+
+static bool init(void) {
+    unsigned en = 1;
+    PE_parse_boot_argn("planck-touch", &en, sizeof(en));
+    if (en == 0) {
+        printf("PlanckTouch: disabled via planck-touch=0\n");
+        return false;
+    }
+    PE_parse_boot_argn("planck-touch-rot", &g_rot, sizeof(g_rot));
+
+    // 1. Ensure GCC clocks for QUPv3 Wrap0 + SE5 are voted ON.
+    uintptr_t gcc_vote = ml_io_map(0x00152000ul, 0x1000);
+    uintptr_t gcc_qup  = ml_io_map(0x00117000ul, 0x1000);
+    if (!gcc_vote || !gcc_qup) {
+        printf("PlanckTouch: GCC map failed\n");
+        return false;
+    }
+    uint32_t vote0 = rd32(gcc_vote + 0x00cu);
+    uint32_t need_vote = (1u << 6) | (1u << 7) | (1u << 15);
+    if ((vote0 & need_vote) != need_vote) {
+        wr32(gcc_vote + 0x00cu, vote0 | need_vote);
+        spin_us(100);
+    }
+    uint32_t s5_halt = rd32(gcc_qup + 0x620u);
+    if (s5_halt & (1u << 31)) {
+        uint32_t cmd_rcgr = rd32(gcc_qup + 0x624u);
+        if (cmd_rcgr & (1u << 31)) {
+            wr32(gcc_qup + 0x628u, 0u); // XO 19.2 MHz bypass
+            wr32(gcc_qup + 0x624u, 1u); // UPDATE
+            spin_us(200);
+        }
+        for (int t = 0; t < 20 && (rd32(gcc_qup + 0x620u) & (1u << 31)); ++t) spin_us(100);
+        s5_halt = rd32(gcc_qup + 0x620u);
+    }
+
+    // 2. Map TLMM EAST GPIO 85/86 (qup5 I2C) and GPIO 125 (INT active-low).
+    uintptr_t gpio85 = ml_io_map(0x03555000ul, 0x1000);
+    uintptr_t gpio86 = ml_io_map(0x03556000ul, 0x1000);
+    g_gpio125 = ml_io_map(0x0357D000ul, 0x1000);
+    if (!gpio85 || !gpio86 || !g_gpio125) {
+        printf("PlanckTouch: TLMM map failed\n");
+        return false;
+    }
+    uint32_t c85 = rd32(gpio85), c86 = rd32(gpio86), c125 = rd32(g_gpio125);
+    if (((c85 >> 2) & 0xfu) != 1u) wr32(gpio85, (1u << 2) | 3u);
+    if (((c86 >> 2) & 0xfu) != 1u) wr32(gpio86, (1u << 2) | 3u);
+    if (((c125 >> 2) & 0xfu) != 0u || (c125 & (1u << 9))) wr32(g_gpio125, 3u);
+
+    // 3. Map GENI SE5 (i2c5 @ 0x00894000).
+    g_se = ml_io_map(0x00894000ul, 0x4000);
+    if (!g_se) {
+        printf("PlanckTouch: SE5 map failed\n");
+        return false;
+    }
+    uint32_t fw = rd32(g_se + kGeniFwRevRo);
+    uint32_t proto = (fw >> 8) & 0xffu;
+    uint32_t ios = rd32(g_se + kGeniIos);
+    uint32_t clk_cfg = rd32(g_se + kGeniSerMClkCfg);
+    uint32_t scl = rd32(g_se + kI2cSclCounters);
+    printf("PlanckTouch: GCC vote=0x%x->0x%x s5_halt=0x%x fw=0x%x proto=%u ios=0x%x clk=0x%x scl=0x%x g125=%u\n",
+           vote0, rd32(gcc_vote + 0x00cu), s5_halt, fw, proto, ios, clk_cfg, scl, rd32(g_gpio125 + 4) & 1u);
+    if (proto != 3u) {
+        printf("PlanckTouch: SE5 proto %u != I2C(3), aborting\n", proto);
+        return false;
+    }
+
+    if (rd32(g_se + kGeniStatus) & 1u) {
+        geni_cancel();
+    }
+    wr32(g_se + kGeniGsiEvEn, 0u);
+    wr32(g_se + kGeniIrqEn, 0u); // Polled mode: never fire GIC SPI 606
+    wr32(g_se + kGeniDmaModeEn, 0u);
+    wr32(g_se + kGeniCgcCtrl, rd32(g_se + kGeniCgcCtrl) | 0x7fu);
+    wr32(g_se + kGeniOutputCtrl, 0x7fu);
+    wr32(g_se + kGeniForceDefault, 1u);
+    wr32(g_se + kGeniTxPack0, 0x0007f8feu);
+    wr32(g_se + kGeniTxPack1, 0x000ffefeu);
+    wr32(g_se + kGeniRxPack0, 0x0007f8feu);
+    wr32(g_se + kGeniRxPack1, 0x000ffefeu);
+    wr32(g_se + kGeniByteGran, 0u);
+    wr32(g_se + kGeniRxWm, 1u);
+    wr32(g_se + kGeniRxRfrWm, 15u);
+    if ((clk_cfg & 1u) == 0u || scl == 0u) {
+        wr32(g_se + kGeniClkSel, 0u);
+        wr32(g_se + kGeniSerMClkCfg, (4u << 4) | 1u);
+        wr32(g_se + kI2cSclCounters, (5u << 20) | (11u << 10) | 22u);
+    }
+    wr32(g_se + kGeniMIrqClear, 0xffffffffu);
+    wr32(g_se + kGeniMIrqEn, 0x4c007e3fu);
+
+    // 4. Read 30-byte I2C-HID Descriptor from reg 0x0001.
+    uint8_t dreg[2] = { static_cast<uint8_t>(kHidDescReg & 0xffu), static_cast<uint8_t>(kHidDescReg >> 8) };
+    uint8_t hdesc[30];
+    memset(hdesc, 0, sizeof(hdesc));
+    int rc = i2c_write_read(kI2cAddr, dreg, 2, hdesc, sizeof(hdesc));
+    if (rc != 0) {
+        printf("PlanckTouch: HID desc read failed rc=%d (ios=0x%x)\n", rc, rd32(g_se + kGeniIos));
+        return false;
+    }
+    uint16_t desc_len = static_cast<uint16_t>(hdesc[0] | (hdesc[1] << 8));
+    uint16_t bcd_ver  = static_cast<uint16_t>(hdesc[2] | (hdesc[3] << 8));
+    uint16_t rdesc_len = static_cast<uint16_t>(hdesc[4] | (hdesc[5] << 8));
+    uint16_t rdesc_reg = static_cast<uint16_t>(hdesc[6] | (hdesc[7] << 8));
+    uint16_t in_reg    = static_cast<uint16_t>(hdesc[8] | (hdesc[9] << 8));
+    uint16_t max_in    = static_cast<uint16_t>(hdesc[10] | (hdesc[11] << 8));
+    uint16_t cmd_reg   = static_cast<uint16_t>(hdesc[16] | (hdesc[17] << 8));
+    uint16_t data_reg  = static_cast<uint16_t>(hdesc[18] | (hdesc[19] << 8));
+    uint16_t vid       = static_cast<uint16_t>(hdesc[20] | (hdesc[21] << 8));
+    uint16_t pid       = static_cast<uint16_t>(hdesc[22] | (hdesc[23] << 8));
+    printf("PlanckTouch: I2C-HID desc len=%u ver=0x%04x rdesc=%u@0x%x in=0x%x(max=%u) cmd=0x%x data=0x%x vid=0x%04x pid=0x%04x\n",
+           desc_len, bcd_ver, rdesc_len, rdesc_reg, in_reg, max_in, cmd_reg, data_reg, vid, pid);
+    if (desc_len != 30 || rdesc_len == 0 || rdesc_len > sizeof(g_rdesc) || max_in < 4 || max_in > sizeof(g_pkt)) {
+        printf("PlanckTouch: invalid I2C-HID descriptor\n");
+        return false;
+    }
+    g_max_in_len = max_in;
+
+    // 5. SET_POWER(ON) + RESET per I2C-HID 1.0 spec.
+    uint8_t pwr_on[4] = { static_cast<uint8_t>(cmd_reg & 0xffu), static_cast<uint8_t>(cmd_reg >> 8), 0x00u, 0x08u };
+    rc = geni_tx(kI2cAddr, pwr_on, sizeof(pwr_on), false);
+    spin_us(5000);
+    uint8_t rst_cmd[4] = { static_cast<uint8_t>(cmd_reg & 0xffu), static_cast<uint8_t>(cmd_reg >> 8), 0x00u, 0x01u };
+    int rst_rc = geni_tx(kI2cAddr, rst_cmd, sizeof(rst_cmd), false);
+    // Wait up to 150ms for RESET sentinel (GPIO 125 low -> 2-byte 0x0000 read).
+    bool saw_int = false;
+    for (int w = 0; w < 150; ++w) {
+        if (int_asserted()) { saw_int = true; break; }
+        spin_us(1000);
+    }
+    if (saw_int) {
+        uint8_t sentinel[2] = { 0xff, 0xff };
+        int s_rc = geni_rx(kI2cAddr, sentinel, 2);
+        printf("PlanckTouch: power=%d reset=%d sentinel rc=%d [%02x %02x]\n",
+               rc, rst_rc, s_rc, sentinel[0], sentinel[1]);
+    } else {
+        printf("PlanckTouch: power=%d reset=%d (no reset INT within 150ms)\n", rc, rst_rc);
+    }
+    // Per Linux i2c_hid_hwreset: send SET_POWER(ON) again AFTER reset.
+    int pwr2_rc = geni_tx(kI2cAddr, pwr_on, sizeof(pwr_on), false);
+    spin_us(5000);
+    printf("PlanckTouch: post-reset SET_POWER(ON) rc=%d g125=%u\n", pwr2_rc, rd32(g_gpio125 + 4) & 1u);
+
+    // 6. Read HID Report Descriptor and parse Touch Screen bitfields.
+    uint8_t rreg[2] = { static_cast<uint8_t>(rdesc_reg & 0xffu), static_cast<uint8_t>(rdesc_reg >> 8) };
+    memset(g_rdesc, 0, rdesc_len);
+    rc = i2c_write_read(kI2cAddr, rreg, 2, g_rdesc, rdesc_len);
+    if (rc != 0) {
+        printf("PlanckTouch: rdesc read failed rc=%d\n", rc);
+        return false;
+    }
+    if (!parse_rdesc(g_rdesc, rdesc_len, &g_layout)) {
+        printf("PlanckTouch: rdesc parse failed (slots=%u); first 32B:", g_layout.num_slots);
+        for (uint16_t i = 0; i < 32 && i < rdesc_len; ++i) printf(" %02x", g_rdesc[i]);
+        printf("\n");
+        return false;
+    }
+    printf("PlanckTouch: READY! rid=%u(has=%u) slots=%u x=[%d..%d]@%u/%u y=[%d..%d]@%u/%u tip=@%u/%u id=@%u/%u cc=@%u/%u rot=%u\n",
+           g_layout.touch_rid, g_layout.has_rid ? 1u : 0u, g_layout.num_slots,
+           g_layout.slots[0].x_min, g_layout.slots[0].x_max, g_layout.slots[0].x_bit, g_layout.slots[0].x_size,
+           g_layout.slots[0].y_min, g_layout.slots[0].y_max, g_layout.slots[0].y_bit, g_layout.slots[0].y_size,
+           g_layout.slots[0].tip_bit, g_layout.slots[0].tip_size,
+           g_layout.slots[0].id_bit, g_layout.slots[0].id_size,
+           g_layout.cc_bit, g_layout.cc_size, g_rot);
+
+    // 7. Send hid-multitouch Feature Reports: Input Mode = MT_INPUTMODE_TOUCHSCREEN (0x02)
+    //    and Surface/Button Switch = 1 if declared in the report descriptor.
+    printf("PlanckTouch: feat mode(rid=%u bit=%u/%u tot=%u) sw(rid=%u bit=%u/%u btn=%u/%u tot=%u)\n",
+           g_layout.mode_rid, g_layout.mode_bit, g_layout.mode_size, g_layout.mode_total_bits,
+           g_layout.sw_rid, g_layout.sw_bit, g_layout.sw_size, g_layout.btn_sw_bit, g_layout.btn_sw_size, g_layout.sw_total_bits);
+    if (g_layout.mode_size > 0 && g_layout.mode_total_bits > 0) {
+        uint16_t plen = static_cast<uint16_t>((g_layout.mode_total_bits + 7u) / 8u);
+        uint8_t fbuf[32];
+        memset(fbuf, 0, sizeof(fbuf));
+        set_bits(fbuf, sizeof(fbuf), g_layout.mode_bit, g_layout.mode_size, 0x02u); // MT_INPUTMODE_TOUCHSCREEN
+        int frc = i2c_hid_set_feature(cmd_reg, data_reg, g_layout.mode_rid, fbuf, plen);
+        printf("PlanckTouch: SET_FEATURE InputMode(rid=%u, val=2, len=%u) rc=%d\n", g_layout.mode_rid, plen, frc);
+        spin_us(5000);
+    }
+    if (g_layout.sw_size > 0 && g_layout.sw_total_bits > 0) {
+        uint16_t plen = static_cast<uint16_t>((g_layout.sw_total_bits + 7u) / 8u);
+        uint8_t fbuf[32];
+        memset(fbuf, 0, sizeof(fbuf));
+        set_bits(fbuf, sizeof(fbuf), g_layout.sw_bit, g_layout.sw_size, 1u);
+        if (g_layout.btn_sw_size > 0) set_bits(fbuf, sizeof(fbuf), g_layout.btn_sw_bit, g_layout.btn_sw_size, 1u);
+        int frc = i2c_hid_set_feature(cmd_reg, data_reg, g_layout.sw_rid, fbuf, plen);
+        printf("PlanckTouch: SET_FEATURE SurfaceSwitch(rid=%u, len=%u) rc=%d\n", g_layout.sw_rid, plen, frc);
+        spin_us(5000);
+    }
+
+    // Drain any stale pending packets.
+    for (int d = 0; d < 4 && int_asserted(); ++d) {
+        (void)geni_rx(kI2cAddr, g_pkt, g_max_in_len);
+    }
+    g_ready = true;
+    return true;
+}
+
+// Poll one packet if INT asserted. Returns true when a complete contact frame is ready in out_* arrays.
+static bool poll_frame(uint8_t *out_count, int *out_ids, uint16_t *out_x, uint16_t *out_y) {
+    if (!g_ready || !int_asserted()) return false;
+    g_int_count++;
+    int rc = geni_rx(kI2cAddr, g_pkt, g_max_in_len);
+    if (rc != 0) {
+        if (++g_i2c_err_count <= 8) printf("PlanckTouch: rx err=%d (cnt=%u)\n", rc, g_i2c_err_count);
+        return false;
+    }
+    uint16_t pkt_len = static_cast<uint16_t>(g_pkt[0] | (g_pkt[1] << 8));
+    g_raw_count++;
+    if (g_raw_count <= 16) {
+        printf("PlanckTouch: raw #%u len=%u b=[", g_raw_count, pkt_len);
+        uint16_t show = (g_max_in_len < 12) ? g_max_in_len : 12;
+        for (uint16_t k = 0; k < show; ++k) printf("%s%02x", k ? " " : "", g_pkt[k]);
+        printf("] cc=%u\n", (pkt_len >= 34) ? g_pkt[33] : 0u);
+    }
+    if (pkt_len < 3 || pkt_len > g_max_in_len) return false;
+
+    const uint8_t *payload = g_pkt + 2;
+    uint32_t plen = static_cast<uint32_t>(pkt_len - 2);
+    if (g_layout.has_rid) {
+        if (payload[0] != g_layout.touch_rid) return false;
+        payload++;
+        plen--;
+    }
+
+    uint32_t cc = g_layout.cc_size ? extract_bits(payload, plen, g_layout.cc_bit, g_layout.cc_size) : 0u;
+    if (g_layout.cc_size) {
+        if (cc > 0) {
+            g_expect_contacts = static_cast<uint8_t>(cc > PLANCK_TOUCH_FINGERS ? PLANCK_TOUCH_FINGERS : cc);
+            g_accum_slots = 0;
+            g_accum_down = 0;
+        }
+        if (g_expect_contacts == 0) {
+            *out_count = 0;
+            return true;
+        }
+    } else {
+        g_expect_contacts = g_layout.num_slots;
+        g_accum_slots = 0;
+        g_accum_down = 0;
+    }
+
+    uint8_t scan_limit = g_layout.num_slots;
+    if (g_expect_contacts > g_layout.num_slots) {
+        uint8_t rem = static_cast<uint8_t>(g_expect_contacts - g_accum_slots);
+        if (rem < scan_limit) scan_limit = rem;
+    }
+    for (uint8_t si = 0; si < scan_limit; ++si) {
+        const FingerField &f = g_layout.slots[si];
+        uint32_t tip = f.tip_size ? extract_bits(payload, plen, f.tip_bit, f.tip_size) : 1u;
+        uint32_t cid = f.id_size ? extract_bits(payload, plen, f.id_bit, f.id_size) : static_cast<uint32_t>(g_accum_slots + 1);
+        int32_t rx = static_cast<int32_t>(extract_bits(payload, plen, f.x_bit, f.x_size));
+        int32_t ry = static_cast<int32_t>(extract_bits(payload, plen, f.y_bit, f.y_size));
+        g_accum_slots++;
+        if (tip && g_accum_down < PLANCK_TOUCH_FINGERS) {
+            uint16_t nx = norm_coord(rx, f.x_min, f.x_max);
+            uint16_t ny = norm_coord(ry, f.y_min, f.y_max);
+            if (g_rot & 1u) { uint16_t t = nx; nx = ny; ny = t; }
+            if (g_rot & 2u) nx = static_cast<uint16_t>(32767u - nx);
+            if (g_rot & 4u) ny = static_cast<uint16_t>(32767u - ny);
+            g_accum_ids[g_accum_down] = static_cast<int>(cid & 0xffu);
+            g_accum_x[g_accum_down] = nx;
+            g_accum_y[g_accum_down] = ny;
+            g_accum_down++;
+        }
+    }
+
+    if (g_accum_slots < g_expect_contacts) return false; // Wait for continuation packet in hybrid mode
+
+    *out_count = g_accum_down;
+    for (uint8_t i = 0; i < g_accum_down; ++i) {
+        out_ids[i] = g_accum_ids[i];
+        out_x[i] = g_accum_x[i];
+        out_y[i] = g_accum_y[i];
+    }
+    g_expect_contacts = 0;
+    return true;
+}
+} // namespace planck_touch
 
 class PlanckHidInput : public IOHIDDevice {
     OSDeclareDefaultStructors(PlanckHidInput)
+    IOWorkLoop *inputLoop = nullptr;
+    IOTimerEventSource *timer = nullptr;
+    IOTimerEventSource *touchTimer = nullptr;
+    IORegistryEntry *cachedDriver = nullptr;
+    bool touchInited = false;
+    int prevIds[PLANCK_TOUCH_FINGERS] = { -1, -1, -1, -1, -1, -1, -1, -1, -1, -1 };
+    uint16_t prevX[PLANCK_TOUCH_FINGERS] = {};
+    uint16_t prevY[PLANCK_TOUCH_FINGERS] = {};
+    bool unlockEnabled = true;
+    bool unlockDone = false;
+    uint32_t readySinceTicks = 0;
+    uint32_t stableTicks = 0;
+    uint32_t lastObservedRetire = 0;
+    uint32_t cycleNum = 0;
+    uint32_t cycleStartRetire = 0;
+    // State machine: 0=wait lockscreen, 1=home down, 2=home up, 3=swipe samples 0..20, 4=tip up, 5=check result
+    uint32_t phase = 0;
+    uint32_t swipeStep = 0;
+    IOReturn lastHomeDown = kIOReturnSuccess;
+    IOReturn lastHomeUp = kIOReturnSuccess;
+    IOReturn lastSwipeRc = kIOReturnSuccess;
+
+    static IORegistryEntry *findEventDriver(IORegistryEntry *parent, unsigned depth) {
+        if (!depth || !parent) return nullptr;
+        OSIterator *it = parent->getChildIterator(gIOServicePlane);
+        if (!it) return nullptr;
+        IORegistryEntry *found = nullptr;
+        while (OSObject *child = it->getNextObject()) {
+            IORegistryEntry *entry = OSDynamicCast(IORegistryEntry, child);
+            if (!entry) continue;
+            if (entry->metaCast("IOHIDEventDriver")) { found = entry; break; }
+            found = findEventDriver(entry, depth - 1);
+            if (found) break;
+        }
+        it->release();
+        return found;
+    }
+
+    static bool hasDigitizerPair(IORegistryEntry *driver) {
+        OSObject *pObj = driver->copyProperty("PrimaryUsagePage");
+        OSObject *uObj = driver->copyProperty("PrimaryUsage");
+        OSNumber *page = OSDynamicCast(OSNumber, pObj);
+        OSNumber *usage = OSDynamicCast(OSNumber, uObj);
+        bool ok = page && usage && page->unsigned32BitValue() == 0x0d && usage->unsigned32BitValue() == 4;
+        OSSafeReleaseNULL(uObj);
+        OSSafeReleaseNULL(pObj);
+        return ok;
+    }
+
+    static void publishDigitizer(IORegistryEntry *driver, IORegistryEntry *dev = nullptr) {
+        driver->setProperty("Built-In", kOSBooleanTrue);
+        driver->setProperty("DisplayIntegrated", kOSBooleanTrue);
+        driver->setProperty("DigitizerCollectionDispatch", kOSBooleanTrue);
+        driver->setProperty("PrimaryUsagePage", static_cast<unsigned long long>(0x0d), 32);
+        driver->setProperty("PrimaryUsage", static_cast<unsigned long long>(4), 32);
+        if (IORegistryEntry *iface = driver->getParentEntry(gIOServicePlane)) {
+            iface->setProperty("Built-In", kOSBooleanTrue);
+            iface->setProperty("DisplayIntegrated", kOSBooleanTrue);
+            iface->setProperty("DigitizerCollectionDispatch", kOSBooleanTrue);
+            iface->setProperty("PrimaryUsagePage", static_cast<unsigned long long>(0x0d), 32);
+            iface->setProperty("PrimaryUsage", static_cast<unsigned long long>(4), 32);
+        }
+        if (dev) {
+            dev->setProperty("PrimaryUsagePage", static_cast<unsigned long long>(0x0d), 32);
+            dev->setProperty("PrimaryUsage", static_cast<unsigned long long>(4), 32);
+        }
+    }
+
+    static uint32_t readU32Prop(IORegistryEntry *e, const char *key) {
+        OSObject *o = e ? e->copyProperty(key) : nullptr;
+        OSNumber *n = OSDynamicCast(OSNumber, o);
+        uint32_t v = n ? n->unsigned32BitValue() : 0xffffffffu;
+        OSSafeReleaseNULL(o);
+        return v;
+    }
+
+    static int readBoolProp(IORegistryEntry *e, const char *key) {
+        OSObject *o = e ? e->copyProperty(key) : nullptr;
+        OSBoolean *b = OSDynamicCast(OSBoolean, o);
+        int v = b ? (b->isTrue() ? 1 : 0) : -1;
+        OSSafeReleaseNULL(o);
+        return v;
+    }
+
+    static void dumpDriverState(IORegistryEntry *driver) {
+        if (!driver) return;
+        IORegistryEntry *iface = driver->getParentEntry(gIOServicePlane);
+        printf("PlanckHID: live drv(pp=0x%x pu=%u bi=%d di=%d dcd=%d) iface(pp=0x%x pu=%u bi=%d di=%d) clients=[",
+               readU32Prop(driver, "PrimaryUsagePage"), readU32Prop(driver, "PrimaryUsage"),
+               readBoolProp(driver, "Built-In"), readBoolProp(driver, "DisplayIntegrated"),
+               readBoolProp(driver, "DigitizerCollectionDispatch"),
+               readU32Prop(iface, "PrimaryUsagePage"), readU32Prop(iface, "PrimaryUsage"),
+               readBoolProp(iface, "Built-In"), readBoolProp(iface, "DisplayIntegrated"));
+        OSIterator *it = driver->getChildIterator(gIOServicePlane);
+        unsigned n = 0;
+        if (it) {
+            while (OSObject *child = it->getNextObject()) {
+                const OSMetaClass *mc = child->getMetaClass();
+                printf("%s%s", n ? "," : "", mc ? mc->getClassName() : "?");
+                n++;
+            }
+            it->release();
+        }
+        printf("](%u)\n", n);
+    }
+
+    IOReturn sendBytes(const uint8_t *bytes, size_t len) {
+        IOBufferMemoryDescriptor *buf = IOBufferMemoryDescriptor::withBytes(bytes, len, kIODirectionNone);
+        if (!buf) return kIOReturnNoMemory;
+        IOReturn rc = handleReport(buf, 0, 0);
+        buf->release();
+        return rc;
+    }
+
+    IOReturn sendSingleTouch(bool tipDown, uint16_t x, uint16_t y) {
+        uint8_t report[1 + PLANCK_TOUCH_FINGERS * 6 + 1];
+        memset(report, 0, sizeof(report));
+        report[0] = 3;
+        report[1] = tipDown ? 3u : 2u; // bit0=TipSwitch, bit1=TouchValid
+        report[2] = 1u;                // Contact Identifier = 1
+        report[3] = static_cast<uint8_t>(x & 0xffu);
+        report[4] = static_cast<uint8_t>((x >> 8) & 0xffu);
+        report[5] = static_cast<uint8_t>(y & 0xffu);
+        report[6] = static_cast<uint8_t>((y >> 8) & 0xffu);
+        for (unsigned s = 1; s < PLANCK_TOUCH_FINGERS; ++s) {
+            report[1 + s * 6 + 1] = static_cast<uint8_t>(200u + s);
+        }
+        report[1 + PLANCK_TOUCH_FINGERS * 6] = 1u; // Contact Count = 1
+        return sendBytes(report, sizeof(report));
+    }
+
+    IOReturn sendMultiTouch(uint8_t count, const int *ids, const uint16_t *xs, const uint16_t *ys) {
+        uint8_t report[1 + PLANCK_TOUCH_FINGERS * 6 + 1];
+        memset(report, 0, sizeof(report));
+        report[0] = 3;
+        unsigned slot = 0;
+        int nextIds[PLANCK_TOUCH_FINGERS];
+        uint16_t nextX[PLANCK_TOUCH_FINGERS], nextY[PLANCK_TOUCH_FINGERS];
+
+        // Emit explicit tip-up (f[0]=2) for any previously active contact that lifted.
+        for (unsigned j = 0; j < PLANCK_TOUCH_FINGERS; ++j) {
+            const int pid = prevIds[j];
+            if (pid < 0) continue;
+            bool kept = false;
+            for (unsigned i = 0; i < count && !kept; ++i) kept = (ids[i] == pid);
+            if (kept || slot >= PLANCK_TOUCH_FINGERS) continue;
+            uint8_t *f = report + 1 + slot * 6;
+            f[0] = 2u; // Tip=0, Valid=1
+            f[1] = static_cast<uint8_t>(pid & 0xff);
+            f[2] = static_cast<uint8_t>(prevX[j] & 0xffu);
+            f[3] = static_cast<uint8_t>((prevX[j] >> 8) & 0xffu);
+            f[4] = static_cast<uint8_t>(prevY[j] & 0xffu);
+            f[5] = static_cast<uint8_t>((prevY[j] >> 8) & 0xffu);
+            slot++;
+        }
+
+        unsigned downCount = 0;
+        for (unsigned pass = 0; pass < 2; ++pass) {
+            for (unsigned i = 0; i < count && slot < PLANCK_TOUCH_FINGERS; ++i) {
+                if (ids[i] < 0) continue;
+                bool dup = false;
+                for (unsigned k = 0; k < downCount && !dup; ++k) dup = (nextIds[k] == ids[i]);
+                if (dup) continue;
+                bool wasDown = false;
+                for (unsigned j = 0; j < PLANCK_TOUCH_FINGERS && !wasDown; ++j) wasDown = (prevIds[j] == ids[i]);
+                if (wasDown != (pass == 0)) continue;
+                uint8_t *f = report + 1 + slot * 6;
+                f[0] = 3u; // Tip=1, Valid=1
+                f[1] = static_cast<uint8_t>(ids[i] & 0xff);
+                f[2] = static_cast<uint8_t>(xs[i] & 0xffu);
+                f[3] = static_cast<uint8_t>((xs[i] >> 8) & 0xffu);
+                f[4] = static_cast<uint8_t>(ys[i] & 0xffu);
+                f[5] = static_cast<uint8_t>((ys[i] >> 8) & 0xffu);
+                nextIds[downCount] = ids[i];
+                nextX[downCount] = xs[i];
+                nextY[downCount] = ys[i];
+                slot++;
+                downCount++;
+            }
+        }
+        if (slot == 0) return kIOReturnSuccess;
+        // Distinct Contact Identifiers on unused slots so IOHIDEventDriver never aliases them to ID 0.
+        for (unsigned s = slot; s < PLANCK_TOUCH_FINGERS; ++s) {
+            report[1 + s * 6 + 1] = static_cast<uint8_t>(200u + s);
+        }
+        report[1 + PLANCK_TOUCH_FINGERS * 6] = static_cast<uint8_t>(slot);
+        IOReturn rc = sendBytes(report, sizeof(report));
+        if (rc == kIOReturnSuccess) {
+            for (unsigned j = 0; j < PLANCK_TOUCH_FINGERS; ++j) {
+                prevIds[j] = (j < downCount) ? nextIds[j] : -1;
+                if (j < downCount) { prevX[j] = nextX[j]; prevY[j] = nextY[j]; }
+            }
+        }
+        return rc;
+    }
+
+    static void touchTick(OSObject *owner, IOTimerEventSource *source) {
+        PlanckHidInput *self = OSDynamicCast(PlanckHidInput, owner);
+        if (!self || !source) return;
+        if (!self->cachedDriver) {
+            source->setTimeoutMS(100);
+            return;
+        }
+        if (!self->touchInited) {
+            self->touchInited = true;
+            if (!planck_touch::init()) {
+                return; // Stop polling if hardware touch init failed
+            }
+        }
+        planck_touch::g_poll_count++;
+        if ((planck_touch::g_poll_count % 1500u) == 0u && planck_touch::g_stat_prints < 12u) {
+            planck_touch::g_stat_prints++;
+            printf("PlanckTouch: stat polls=%u ints=%u raw=%u evs=%u g125=%u ios=0x%x\n",
+                   planck_touch::g_poll_count, planck_touch::g_int_count, planck_touch::g_raw_count,
+                   planck_touch::g_ev_count, planck_touch::rd32(planck_touch::g_gpio125 + 4) & 1u,
+                   planck_touch::rd32(planck_touch::g_se + planck_touch::kGeniIos));
+        }
+        for (int burst = 0; burst < 4 && planck_touch::int_asserted(); ++burst) {
+            uint8_t n = 0;
+            int ids[PLANCK_TOUCH_FINGERS];
+            uint16_t xs[PLANCK_TOUCH_FINGERS], ys[PLANCK_TOUCH_FINGERS];
+            if (planck_touch::poll_frame(&n, ids, xs, ys)) {
+                if (!planck_edge::g_trace_real) {
+                    planck_edge::g_trace_real = 1;
+                    dumpDriverState(self->cachedDriver);
+                }
+                if (n > 0) self->unlockDone = true; // Real user touch cancels synthetic unlock
+                IOReturn rc = self->sendMultiTouch(n, ids, xs, ys);
+                planck_touch::g_ev_count++;
+                if (planck_touch::g_ev_count <= 6 || (planck_touch::g_ev_count % 200) == 0) {
+                    printf("PlanckTouch: ev #%u n=%u f0=(id=%d x=%u y=%u) rc=0x%x edge=%u/%u swap=%u\n",
+                           planck_touch::g_ev_count, n, n ? ids[0] : -1,
+                           n ? xs[0] : 0u, n ? ys[0] : 0u, (unsigned)rc,
+                           planck_edge::g_contacts_edge, planck_edge::g_contacts_begun,
+                           native_legacy_swap_validation_calls);
+                }
+            }
+        }
+        source->setTimeoutMS(8);
+    }
+
+    static void tick(OSObject *owner, IOTimerEventSource *source) {
+        PlanckHidInput *self = OSDynamicCast(PlanckHidInput, owner);
+        if (!self || !source) return;
+
+        if (!self->cachedDriver) {
+            IORegistryEntry *drv = findEventDriver(self, 4);
+            if (!drv) {
+                source->setTimeoutMS(250);
+                return;
+            }
+            self->cachedDriver = drv;
+            publishDigitizer(drv, self);
+            planck_edge::install(drv);
+            printf("PlanckHID: IOHIDEventDriver attached (%p), digitizer+edge ready!\n", drv);
+        } else if (!hasDigitizerPair(self->cachedDriver)) {
+            publishDigitizer(self->cachedDriver, self);
+            printf("PlanckHID: re-published digitizer usage pair on %p\n", self->cachedDriver);
+        }
+
+        if (!self->unlockEnabled || self->unlockDone) {
+            source->setTimeoutMS(2000);
+            return;
+        }
+
+        const uint32_t ret = native_legacy_retirement_calls;
+        if (self->phase == 0) {
+            // Wait until Lock Screen has started rendering (past Apple logo frames 0..3 + PosterBoard #4).
+            if (ret < 5) {
+                source->setTimeoutMS(500);
+                return;
+            }
+            if (self->readySinceTicks == 0) {
+                self->lastObservedRetire = ret;
+                self->readySinceTicks = 1;
+                self->stableTicks = 0;
+                printf("PlanckHID: Lock Screen detected (retire=%u), waiting to settle...\n", ret);
+                source->setTimeoutMS(500);
+                return;
+            }
+            self->readySinceTicks++;
+            if (ret != self->lastObservedRetire) {
+                self->lastObservedRetire = ret;
+                self->stableTicks = 0;
+            } else {
+                self->stableTicks++;
+            }
+            // Start after 3s of no new frames (6 x 500ms) or 8s max (16 x 500ms) since retire >= 5.
+            if (self->stableTicks < 6 && self->readySinceTicks < 16) {
+                source->setTimeoutMS(500);
+                return;
+            }
+            self->cycleNum++;
+            self->cycleStartRetire = ret;
+            self->phase = 1;
+            source->setTimeoutMS(50);
+            return;
+        }
+
+        if (self->phase == 1) {
+            const uint8_t down[2] = { 2, 1 };
+            self->lastHomeDown = self->sendBytes(down, sizeof(down));
+            self->phase = 2;
+            source->setTimeoutMS(100);
+            return;
+        }
+
+        if (self->phase == 2) {
+            const uint8_t up[2] = { 2, 0 };
+            self->lastHomeUp = self->sendBytes(up, sizeof(up));
+            self->swipeStep = 0;
+            self->lastSwipeRc = kIOReturnSuccess;
+            self->phase = 3;
+            source->setTimeoutMS(400);
+            return;
+        }
+
+        if (self->phase == 3) {
+            // 21 samples x 20ms from bottom edge (y=32500) upward to y=6500 along center x=16384.
+            const uint16_t y = static_cast<uint16_t>(32500u - self->swipeStep * 1300u);
+            IOReturn rc = self->sendSingleTouch(true, 16384u, y);
+            if (rc != kIOReturnSuccess) self->lastSwipeRc = rc;
+            self->swipeStep++;
+            if (self->swipeStep < 21) {
+                source->setTimeoutMS(20);
+            } else {
+                self->phase = 4;
+                source->setTimeoutMS(20);
+            }
+            return;
+        }
+
+        if (self->phase == 4) {
+            IOReturn rc = self->sendSingleTouch(false, 16384u, 6500u);
+            if (rc != kIOReturnSuccess) self->lastSwipeRc = rc;
+            printf("PlanckHID: unlock cycle #%u sent (home=0x%x/0x%x swipe=0x%x edge=%u/%u retire=%u)\n",
+                   self->cycleNum, (unsigned)self->lastHomeDown, (unsigned)self->lastHomeUp,
+                   (unsigned)self->lastSwipeRc, planck_edge::g_contacts_edge, planck_edge::g_contacts_begun, ret);
+            self->phase = 5;
+            source->setTimeoutMS(5000);
+            return;
+        }
+
+        // Phase 5: verify frame delta 5s after gesture.
+        const uint32_t delta = (ret >= self->cycleStartRetire) ? (ret - self->cycleStartRetire) : 0u;
+        printf("PlanckHID: cycle #%u result delta=%u frames (retire=%u->%u)\n",
+               self->cycleNum, delta, self->cycleStartRetire, ret);
+        if (delta >= 8 || self->cycleNum >= 6) {
+            self->unlockDone = true;
+            printf("PlanckHID: auto-unlock finished (cycles=%u, retire=%u)\n", self->cycleNum, ret);
+            source->setTimeoutMS(2000);
+            return;
+        }
+        self->cycleNum++;
+        self->cycleStartRetire = ret;
+        self->phase = 1;
+        source->setTimeoutMS(2000);
+    }
+
 public:
     bool init(OSDictionary *properties = nullptr) override {
         return IOHIDDevice::init(properties);
     }
     bool start(IOService *provider) override {
+        unsigned en = 1;
+        PE_parse_boot_argn("planck-unlock", &en, sizeof(en));
+        unlockEnabled = (en != 0);
+        setProperty("HIDDefaultBehavior", kOSBooleanTrue);
         setProperty("Built-In", kOSBooleanTrue);
+        setProperty("DisplayIntegrated", kOSBooleanTrue);
+        setProperty("DigitizerCollectionDispatch", kOSBooleanTrue);
         setProperty("Transport", "Virtual");
         setProperty("Product", "Planck Virtual HID");
-        return IOHIDDevice::start(provider);
+        if (!IOHIDDevice::start(provider)) return false;
+        inputLoop = IOWorkLoop::workLoop();
+        if (inputLoop) {
+            timer = IOTimerEventSource::timerEventSource(this, &PlanckHidInput::tick);
+            if (timer && inputLoop->addEventSource(timer) == kIOReturnSuccess) {
+                timer->setTimeoutMS(250);
+            } else {
+                OSSafeReleaseNULL(timer);
+            }
+            touchTimer = IOTimerEventSource::timerEventSource(this, &PlanckHidInput::touchTick);
+            if (touchTimer && inputLoop->addEventSource(touchTimer) == kIOReturnSuccess) {
+                touchTimer->setTimeoutMS(500);
+            } else {
+                OSSafeReleaseNULL(touchTimer);
+            }
+        }
+        return true;
     }
     OSString *newTransportString() const override {
         return OSString::withCString("Virtual");
@@ -539,7 +1799,7 @@ public:
     IOReturn newReportDescriptor(IOMemoryDescriptor **descriptor) const override {
         if (!descriptor) return kIOReturnBadArgument;
         IOBufferMemoryDescriptor *buf = IOBufferMemoryDescriptor::withBytes(
-            kPlanckHidReportDescriptor, sizeof(kPlanckHidReportDescriptor), kIODirectionOut);
+            kPlanckHidReportDescriptor, sizeof(kPlanckHidReportDescriptor), kIODirectionNone);
         if (!buf) return kIOReturnNoMemory;
         *descriptor = buf;
         return kIOReturnSuccess;
@@ -547,6 +1807,351 @@ public:
 };
 
 OSDefineMetaClassAndStructors(PlanckHidInput, IOHIDDevice)
+
+// SDM850 (HUAWEI MateBook E 2019 / planck) Embedded Controller battery driver:
+// QUPv3 SE7 (i2c7 @ 0x0089C000), TLMM SOUTH GPIO 93/94 (func 3 = qup7), EC @ 0x76.
+// Protocol from New-Wheat/Linux-for-HUAWEI-MateBook-E-2019 (huawei-planck-ec.c & huawei-planck-battery.c):
+//   read_common(cmd): SMBus write [0x21, cmd], then read block from reg [0x21].
+//   0x80 (26B): design_cap@4, design_volt@6, volt_now@16, curr_now@18(s16), full_cap@20, cap_now@22, cycles@24
+//   0xdd (1B):  state (bit0=discharging, bit1=charging)
+//   0xdb (1B):  online (bit0=ac_online, bit1=bat_present)
+namespace planck_ec {
+static constexpr uint8_t kEcAddr = 0x76;
+static constexpr uint8_t kRegCommon = 0x21;
+static uintptr_t g_se7 = 0;
+static bool g_ec_ready = false;
+
+static void se7_cancel(void) {
+    using namespace planck_touch;
+    wr32(g_se7 + kGeniTxWm, 0u);
+    wr32(g_se7 + kGeniMCmdCtrl, 4u);
+    uint64_t dl = now_ticks() + (tick_freq() * 10ULL) / 1000ULL;
+    while (now_ticks() < dl) {
+        uint32_t st = rd32(g_se7 + kGeniMIrqStatus);
+        if (st & (kMIrqCancel | kMIrqDone)) { wr32(g_se7 + kGeniMIrqClear, st); return; }
+        __asm__ volatile("yield");
+    }
+    wr32(g_se7 + kGeniMCmdCtrl, 2u);
+    dl = now_ticks() + (tick_freq() * 10ULL) / 1000ULL;
+    while (now_ticks() < dl) {
+        uint32_t st = rd32(g_se7 + kGeniMIrqStatus);
+        if (st & kMIrqAbort) { wr32(g_se7 + kGeniMIrqClear, st); return; }
+        __asm__ volatile("yield");
+    }
+    wr32(g_se7 + kGeniMIrqClear, 0xffffffffu);
+}
+
+static int se7_tx(uint8_t addr, const uint8_t *buf, uint32_t len, bool stretch) {
+    using namespace planck_touch;
+    wr32(g_se7 + kGeniMIrqClear, 0xffffffffu);
+    wr32(g_se7 + kI2cTxLen, len);
+    uint32_t m_param = (static_cast<uint32_t>(addr & 0x7fu) << 9) | (stretch ? 4u : 0u);
+    wr32(g_se7 + kGeniMCmd0, (1u << 27) | m_param);
+    uint32_t sent = 0;
+    uint64_t dl = now_ticks() + (tick_freq() * 30ULL) / 1000ULL;
+    while (now_ticks() < dl) {
+        while (sent < len && (rd32(g_se7 + kGeniTxFifoStat) & 0xfffffffu) < 12u) {
+            uint32_t w = 0;
+            for (uint32_t p = 0; p < 4 && sent < len; ++p) w |= static_cast<uint32_t>(buf[sent++]) << (p * 8);
+            wr32(g_se7 + kGeniTxFifo, w);
+        }
+        uint32_t st = rd32(g_se7 + kGeniMIrqStatus);
+        if (st) wr32(g_se7 + kGeniMIrqClear, st);
+        if (st & kMIrqErrMask) { se7_cancel(); return -static_cast<int>(st); }
+        if (st & kMIrqDone) return 0;
+        __asm__ volatile("yield");
+    }
+    se7_cancel();
+    return -1;
+}
+
+static int se7_rx(uint8_t addr, uint8_t *out, uint32_t len) {
+    using namespace planck_touch;
+    wr32(g_se7 + kGeniMIrqClear, 0xffffffffu);
+    wr32(g_se7 + kI2cRxLen, len);
+    uint32_t m_param = static_cast<uint32_t>(addr & 0x7fu) << 9;
+    wr32(g_se7 + kGeniMCmd0, (2u << 27) | m_param);
+    uint32_t got = 0;
+    uint64_t dl = now_ticks() + (tick_freq() * 60ULL) / 1000ULL;
+    while (now_ticks() < dl) {
+        uint32_t rxc = rd32(g_se7 + kGeniRxFifoStat) & 0x1ffffffu;
+        if (rxc > 16u) rxc = 16u;
+        while (rxc--) {
+            uint32_t w = rd32(g_se7 + kGeniRxFifo);
+            for (uint32_t p = 0; p < 4 && got < len; ++p) { out[got++] = static_cast<uint8_t>(w & 0xffu); w >>= 8; }
+        }
+        uint32_t st = rd32(g_se7 + kGeniMIrqStatus);
+        if (st) wr32(g_se7 + kGeniMIrqClear, st);
+        if (st & kMIrqErrMask) { se7_cancel(); return -static_cast<int>(st); }
+        if (st & kMIrqDone) {
+            rxc = rd32(g_se7 + kGeniRxFifoStat) & 0x1ffffffu;
+            if (rxc > 16u) rxc = 16u;
+            while (rxc--) {
+                uint32_t w = rd32(g_se7 + kGeniRxFifo);
+                for (uint32_t p = 0; p < 4 && got < len; ++p) { out[got++] = static_cast<uint8_t>(w & 0xffu); w >>= 8; }
+            }
+            return (got == len) ? 0 : -2;
+        }
+        __asm__ volatile("yield");
+    }
+    se7_cancel();
+    return -1;
+}
+
+static int read_common(uint8_t cmd, uint8_t *out, uint32_t len) {
+    if (!g_ec_ready) return -1;
+    IOSleep(15); // EC requires ~13ms spacing between SMBus transfers to avoid NACK
+    uint8_t req[2] = { kRegCommon, cmd };
+    int rc = se7_tx(kEcAddr, req, 2, false);
+    if (rc != 0) return rc;
+    uint8_t reg = kRegCommon;
+    rc = se7_tx(kEcAddr, &reg, 1, true);
+    if (rc != 0) return rc;
+    return se7_rx(kEcAddr, out, len);
+}
+
+static bool init(void) {
+    using namespace planck_touch;
+    uintptr_t gcc_vote = ml_io_map(0x00152000ul, 0x1000);
+    uintptr_t gcc_s7   = ml_io_map(0x00117000ul, 0x1000);
+    if (!gcc_vote || !gcc_s7) return false;
+    uint32_t vote0 = rd32(gcc_vote + 0x00cu);
+    uint32_t need = (1u << 6) | (1u << 7) | (1u << 17); // WRAP0 M_AHB, S_AHB, S7
+    if ((vote0 & need) != need) {
+        wr32(gcc_vote + 0x00cu, vote0 | need);
+        spin_us(1000);
+    }
+    uint32_t s7_halt = rd32(gcc_s7 + 0x880u);
+    if (s7_halt & 0x80000000u) {
+        printf("PlanckBat: GCC S7 clock halted (vote=0x%x halt=0x%x)\n", rd32(gcc_vote + 0x00cu), s7_halt);
+        return false;
+    }
+    // TLMM SOUTH (0x03D00000): GPIO 93/94 func 3 = qup7
+    uintptr_t gpio93 = ml_io_map(0x03D5D000ul, 0x1000);
+    uintptr_t gpio94 = ml_io_map(0x03D5E000ul, 0x1000);
+    if (!gpio93 || !gpio94) return false;
+    uint32_t c93 = rd32(gpio93), c94 = rd32(gpio94);
+    if (((c93 >> 2) & 0xfu) != 3u) wr32(gpio93, (3u << 2) | 0u);
+    if (((c94 >> 2) & 0xfu) != 3u) wr32(gpio94, (3u << 2) | 0u);
+
+    g_se7 = ml_io_map(0x0089C000ul, 0x4000);
+    if (!g_se7) return false;
+    uint32_t fw = rd32(g_se7 + kGeniFwRevRo);
+    uint32_t proto = (fw >> 8) & 0xffu;
+    uint32_t ios = rd32(g_se7 + kGeniIos);
+    uint32_t clk_cfg = rd32(g_se7 + kGeniSerMClkCfg);
+    uint32_t scl = rd32(g_se7 + kI2cSclCounters);
+    printf("PlanckBat: SE7 vote=0x%x s7_halt=0x%x fw=0x%x proto=%u ios=0x%x clk=0x%x scl=0x%x\n",
+           rd32(gcc_vote + 0x00cu), s7_halt, fw, proto, ios, clk_cfg, scl);
+    if (proto != 3u) return false;
+
+    if (rd32(g_se7 + kGeniStatus) & 1u) se7_cancel();
+    wr32(g_se7 + kGeniGsiEvEn, 0u);
+    wr32(g_se7 + kGeniIrqEn, 0u);
+    wr32(g_se7 + kGeniDmaModeEn, 0u);
+    wr32(g_se7 + kGeniCgcCtrl, rd32(g_se7 + kGeniCgcCtrl) | 0x7fu);
+    wr32(g_se7 + kGeniOutputCtrl, 0x7fu);
+    wr32(g_se7 + kGeniForceDefault, 1u);
+    wr32(g_se7 + kGeniTxPack0, 0x0007f8feu);
+    wr32(g_se7 + kGeniTxPack1, 0x000ffefeu);
+    wr32(g_se7 + kGeniRxPack0, 0x0007f8feu);
+    wr32(g_se7 + kGeniRxPack1, 0x000ffefeu);
+    wr32(g_se7 + kGeniByteGran, 0u);
+    wr32(g_se7 + kGeniRxWm, 1u);
+    wr32(g_se7 + kGeniRxRfrWm, 15u);
+    if ((clk_cfg & 1u) == 0u || scl == 0u) {
+        wr32(g_se7 + kGeniClkSel, 0u);
+        wr32(g_se7 + kGeniSerMClkCfg, (4u << 4) | 1u);
+        wr32(g_se7 + kI2cSclCounters, (5u << 20) | (11u << 10) | 22u);
+    }
+    wr32(g_se7 + kGeniMIrqClear, 0xffffffffu);
+    wr32(g_se7 + kGeniMIrqEn, 0x4c007e3fu);
+    g_ec_ready = true;
+    return true;
+}
+
+struct BatSample {
+    uint16_t design_cap, design_volt, volt_now, full_cap, cap_now, cycles;
+    int16_t curr_now;
+    uint8_t state, online;
+    uint32_t pct;
+    bool ac_online, charging, full, installed;
+};
+
+static inline uint16_t le16(const uint8_t *p) { return static_cast<uint16_t>(p[0] | (p[1] << 8)); }
+
+static bool sample(BatSample *out) {
+    uint8_t raw[26];
+    uint8_t st = 0, on = 0;
+    int rc0 = read_common(0x80u, raw, sizeof(raw));
+    if (rc0 != 0) {
+        printf("PlanckBat: EC cmd 0x80 failed rc=%d\n", rc0);
+        return false;
+    }
+    int rc1 = read_common(0xddu, &st, 1);
+    int rc2 = read_common(0xdbu, &on, 1);
+    if (rc1 != 0 || rc2 != 0) {
+        printf("PlanckBat: EC state/online failed rc1=%d rc2=%d\n", rc1, rc2);
+        return false;
+    }
+    out->design_cap  = le16(raw + 4);
+    out->design_volt = le16(raw + 6);
+    out->volt_now    = le16(raw + 16);
+    out->curr_now    = static_cast<int16_t>(le16(raw + 18));
+    out->full_cap    = le16(raw + 20);
+    out->cap_now     = le16(raw + 22);
+    out->cycles      = le16(raw + 24);
+    out->state       = st;
+    out->online      = on;
+    uint32_t denom = out->full_cap ? out->full_cap : (out->design_cap ? out->design_cap : 1u);
+    uint32_t pct = (static_cast<uint32_t>(out->cap_now) * 100u) / denom;
+    if (pct > 100u) pct = 100u;
+    if (pct == 0u && out->volt_now > 3000u) pct = 1u;
+    out->pct       = pct;
+    out->ac_online = (on & 0x01u) != 0;
+    out->installed = (on & 0x02u) != 0 || out->volt_now > 3000u;
+    out->full      = (out->cap_now >= denom && denom > 0) || pct >= 100u;
+    out->charging  = ((st & 0x02u) != 0) && !out->full;
+    return true;
+}
+} // namespace planck_ec
+
+namespace planck_osm {
+static inline uint32_t rd32(uintptr_t a) {
+    uint32_t v = *reinterpret_cast<const volatile uint32_t *>(a);
+    __asm__ volatile("dmb ld" ::: "memory");
+    return v;
+}
+static inline void wr32(uintptr_t a, uint32_t v) {
+    __asm__ volatile("dmb st" ::: "memory");
+    *reinterpret_cast<volatile uint32_t *>(a) = v;
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+static void boost_domain(unsigned dom, uint64_t phys) {
+    uintptr_t base = static_cast<uintptr_t>(ml_io_map(static_cast<vm_offset_t>(phys), 0x1400u));
+    if (!base) {
+        printf("PlanckOSM[%u]: ml_io_map(0x%llx) failed\n", dom, (unsigned long long)phys);
+        return;
+    }
+    uint32_t en = rd32(base + 0x000u);
+    if ((en & 1u) == 0u) {
+        printf("PlanckOSM[%u]: disabled (en=0x%x)\n", dom, en);
+        return;
+    }
+    uint32_t cur_idx = rd32(base + 0x920u) & 0xffu;
+    uint32_t cur_lval = rd32(base + 0x704u) & 0x3ffu;
+    uint32_t cur_mhz = (cur_lval * 19200u) / 1000u;
+
+    uint32_t prev_khz = 0;
+    uint32_t entries = 0;
+    uint32_t best_idx = cur_idx, best_khz = 0;
+    uint32_t all_idx = cur_idx, all_khz = 0;
+    for (uint32_t i = 0; i < 40u; ++i) {
+        uint32_t data = rd32(base + 0x110u + i * 32u);
+        uint32_t src = (data >> 30) & 3u;
+        uint32_t lval = data & 0xffu;
+        uint32_t core_cnt = (data >> 16) & 7u;
+        uint32_t khz = src ? (lval * 19200u) : 300000u;
+        if (i > 0 && khz == prev_khz) break;
+        entries = i + 1u;
+        if (khz > best_khz) {
+            best_khz = khz;
+            best_idx = i;
+        }
+        if (core_cnt != 1u && khz > all_khz) {
+            all_khz = khz;
+            all_idx = i;
+        }
+        prev_khz = khz;
+    }
+    if (entries > 0 && best_idx != cur_idx) {
+        wr32(base + 0x920u, best_idx);
+        IOSleep(5);
+    }
+    uint32_t now_lval = rd32(base + 0x704u) & 0x3ffu;
+    uint32_t now_mhz = (now_lval * 19200u) / 1000u;
+    printf("PlanckOSM[%u]: en=0x%x n=%u before=idx%u(%uMHz) set=idx%u(%uMHz all=idx%u/%uMHz) after=%uMHz\n",
+           dom, en, entries, cur_idx, cur_mhz, best_idx, best_khz / 1000u, all_idx, all_khz / 1000u, now_mhz);
+}
+static void boost_all() {
+    uint32_t en = 1;
+    PE_parse_boot_argn("planck-osm", &en, sizeof(en));
+    if (!en) return;
+    boost_domain(0, 0x17d43000ull); // LITTLE cluster (CPU 0-3, Cortex-A55)
+    boost_domain(1, 0x17d45800ull); // BIG cluster (CPU 4-7, Cortex-A75)
+}
+} // namespace planck_osm
+
+class PlanckBattery : public IOPMPowerSource {
+    OSDeclareDefaultStructors(PlanckBattery)
+    uint32_t lastPct = 999u;
+    bool lastAc = false;
+    bool lastChg = false;
+    uint32_t pollLogs = 0;
+
+public:
+    void applySample(const planck_ec::BatSample &s, bool fromEc) {
+        setBatteryInstalled(s.installed);
+        setExternalConnected(s.ac_online);
+        setExternalChargeCapable(s.ac_online);
+        setIsCharging(s.charging);
+        setCurrentCapacity(s.pct);
+        setMaxCapacity(100u);
+        setVoltage(s.volt_now);
+        setAmperage(s.curr_now);
+        setCycleCount(s.cycles);
+        setAtWarnLevel(s.pct <= 20u);
+        setAtCriticalLevel(s.pct <= 5u);
+        setTimeRemaining(s.charging ? 60 : (s.pct * 4));
+        setProperty("FullyCharged", s.full ? kOSBooleanTrue : kOSBooleanFalse);
+        setProperty("AppleRawCurrentCapacity", static_cast<unsigned long long>(s.cap_now), 32);
+        setProperty("AppleRawMaxCapacity", static_cast<unsigned long long>(s.full_cap), 32);
+        setProperty("DesignCapacity", static_cast<unsigned long long>(s.design_cap), 32);
+        setProperty("InstantAmperage", static_cast<unsigned long long>(static_cast<int64_t>(s.curr_now)), 32);
+        setProperty("Temperature", static_cast<unsigned long long>(2980u), 32);
+        setProperty("NominalChargeCapacity", static_cast<unsigned long long>(s.full_cap), 32);
+        setProperty("BatteryInstalled", s.installed ? kOSBooleanTrue : kOSBooleanFalse);
+        updateStatus();
+        if (pollLogs < 6u || s.pct != lastPct || s.ac_online != lastAc || s.charging != lastChg) {
+            pollLogs++;
+            lastPct = s.pct;
+            lastAc = s.ac_online;
+            lastChg = s.charging;
+            printf("PlanckBat: %s pct=%u%% (%u/%umAh des=%u) V=%umV I=%dmA cyc=%u st=0x%x on=0x%x ac=%u chg=%u full=%u\n",
+                   fromEc ? "EC" : "FALLBACK", s.pct, s.cap_now, s.full_cap, s.design_cap,
+                   s.volt_now, (int)s.curr_now, s.cycles, s.state, s.online,
+                   s.ac_online ? 1u : 0u, s.charging ? 1u : 0u, s.full ? 1u : 0u);
+        }
+    }
+
+    static void pollWorker(void *arg, wait_result_t) {
+        PlanckBattery *self = static_cast<PlanckBattery *>(arg);
+        planck_osm::boost_all();
+        bool ecOk = planck_ec::init();
+        planck_ec::BatSample s;
+        if (ecOk && planck_ec::sample(&s)) {
+            self->applySample(s, true);
+        } else {
+            // Graceful fallback so status bar battery icon still works if EC NACKs
+            memset(&s, 0, sizeof(s));
+            s.design_cap = 4740; s.design_volt = 7640; s.volt_now = 7800;
+            s.full_cap = 4500; s.cap_now = 3600; s.cycles = 1;
+            s.pct = 80; s.installed = true; s.ac_online = true; s.charging = false; s.full = false;
+            self->applySample(s, false);
+        }
+        extern void planck_gpu_probe_boot(void) __asm__("_planck_gpu_probe_boot");
+        planck_gpu_probe_boot();
+        for (;;) {
+            IOSleep(10000);
+            if (!ecOk) continue;
+            if (planck_ec::sample(&s)) {
+                self->applySample(s, true);
+            }
+        }
+    }
+};
+
+OSDefineMetaClassAndStructors(PlanckBattery, IOPMPowerSource)
 
 extern "C" void planck_hid_input_probe(void) {
     static bool done = false;
@@ -568,10 +2173,30 @@ extern "C" void planck_hid_input_probe(void) {
         OSSafeReleaseNULL(resource);
         return;
     }
+    // Publish PlanckBattery (IOPMPowerSource backed by real Huawei EC on i2c7 @ 0x76)
+    if (IOService *resRoot = IOService::getResourceService()) {
+        PlanckBattery *bat = new PlanckBattery;
+        if (bat && bat->init() && bat->attach(resRoot)) {
+            bat->setName("PlanckBattery");
+            planck_ec::BatSample initS;
+            memset(&initS, 0, sizeof(initS));
+            initS.design_cap = 4740; initS.design_volt = 7640; initS.volt_now = 7800;
+            initS.full_cap = 4500; initS.cap_now = 3600; initS.cycles = 1;
+            initS.pct = 80; initS.installed = true; initS.ac_online = true;
+            bat->applySample(initS, false);
+            bat->registerService();
+            thread_t bthr = nullptr;
+            if (kernel_thread_start(&PlanckBattery::pollWorker, bat, &bthr) == KERN_SUCCESS) {
+                thread_deallocate(bthr);
+            }
+        } else if (bat) {
+            bat->release();
+        }
+    }
     IOService *dev = new PlanckHidInput;
     bool ok = dev && dev->metaCast("IOHIDDevice") && dev->init() && dev->attach(resource) && dev->start(resource);
     if (ok) {
-        printf("PlanckHID: PlanckHidInput (IOHIDDevice) published under IOHIDResource!\n");
+        printf("PlanckHID: PlanckHidInput (Kbd+Consumer+Digitizer) published under IOHIDResource!\n");
     } else {
         printf("PlanckHID: PlanckHidInput publish failed (dev=%p)\n", dev);
         if (dev) { dev->detach(resource); dev->release(); }
@@ -775,7 +2400,7 @@ void native_legacy_pm_observed(unsigned stage, IOReturn status, unsigned long or
     uint32_t n = native_legacy_pm_calls;
     native_legacy_pm_calls = n + 1;
     if (stage == 3) native_legacy_pm_callbacks = native_legacy_pm_callbacks + 1;
-    if (n < 8) printf("PlanckDisplay: pm #%u stage=%u status=0x%x ord=%lu\n", n, stage, (unsigned)status, ordinal);
+    if (n < 24) printf("PlanckDisplay: pm #%u stage=%u status=0x%x ord=%lu\n", n, stage, (unsigned)status, ordinal);
 }
 void native_legacy_surface_rejected(uint64_t w, uint64_t h, uint32_t fmt, uint32_t planes, uint64_t stride, uint64_t alloc, uint64_t mem) {
     static uint32_t rej_n = 0;
@@ -812,14 +2437,20 @@ void native_legacy_swap_validation_observed(bool accepted, unsigned reason, cons
         planck_screen_muted = 1;
     }
     static uint32_t rej_logged = 0;
-    if (n < 24 || (!accepted && rej_logged < 32)) {
+    if (n < 6 || (!accepted && rej_logged < 16)) {
         if (!accepted) rej_logged++;
         printf("PlanckDisplay: swap #%u acc=%u reason=%u surf=%llx\n",
                n, accepted ? 1u : 0u, reason, (uint64_t)(uintptr_t)surface);
     }
 }
-void native_legacy_copy_timing_observed(uint64_t, uint64_t) {
+volatile uint64_t native_legacy_copy_ticks_total = 0;
+volatile uint64_t native_legacy_copy_ticks_last = 0;
+volatile uint64_t native_legacy_copy_ticks_max = 0;
+void native_legacy_copy_timing_observed(uint64_t ticks, uint64_t) {
     native_legacy_copy_n = native_legacy_copy_n + 1;
+    native_legacy_copy_ticks_total = native_legacy_copy_ticks_total + ticks;
+    native_legacy_copy_ticks_last = ticks;
+    if (ticks > native_legacy_copy_ticks_max) native_legacy_copy_ticks_max = ticks;
 }
 void native_legacy_transfer_observed(IOReturn status, const void *request, uint64_t bytes) {
     uint32_t n = native_legacy_transfer_calls;
@@ -827,10 +2458,8 @@ void native_legacy_transfer_observed(IOReturn status, const void *request, uint6
     native_legacy_transfer_status = status;
     native_legacy_transfer_request = (uintptr_t)request;
     native_legacy_transfer_bytes = bytes;
-    if (n < 16 || (n % 60) == 0 || status != kIOReturnSuccess) {
-        if (n < 16 || (n % 60) == 0 || n < 32) {
-            printf("PlanckDisplay: xfer #%u status=0x%x bytes=%llu\n", n, (unsigned)status, bytes);
-        }
+    if (n < 6 || status != kIOReturnSuccess) {
+        printf("PlanckDisplay: xfer #%u status=0x%x bytes=%llu\n", n, (unsigned)status, bytes);
     }
 }
 bool native_legacy_gpu_offer(void *, IOMemoryDescriptor *, uint64_t, uint32_t, uint32_t, uint32_t) { return false; }
@@ -848,7 +2477,7 @@ void native_legacy_retirement_observed(IOService *display) {
     native_legacy_retired_frames = frames;
     uint32_t n = native_legacy_retirement_calls;
     native_legacy_retirement_calls = n + 1;
-    if (n < 16 || (n % 60) == 0) {
+    if (n < 6) {
         printf("PlanckDisplay: retire #%u comp=%u pres=%u frames=%u\n", n, completed, presented, frames);
     }
 }
@@ -1162,16 +2791,61 @@ proc_c = OUT / 'PlanckProcProbe.c'
 proc_c.write_text(r'''
 #include <kern/task.h>
 #include <kern/thread.h>
+#include <kern/processor.h>
 #include <kern/simple_lock.h>
 #include <machine/machine_routines.h>
 #include <arm/thread.h>
+#include <vm/vm_map.h>
+#include <vm/pmap.h>
 #include <string.h>
 #include <kern/misc_protos.h>
+
+extern volatile uint32_t armcpu_core_timer[8];
+extern volatile uint32_t armcpu_core_sgi[8];
+__attribute__((weak)) volatile uint32_t armcpu_core_irq_phase[8] = {0};
+__attribute__((weak)) volatile uint32_t armcpu_core_irq_id[8] = {0};
+extern volatile uint32_t armcpu_smp_step[8];
+extern volatile uint32_t armcpu_smp_fail[8];
+extern volatile int32_t armcpu_smp_psci_rc[8];
+__attribute__((weak)) volatile uint32_t native_legacy_swapstat[16] = {0};
+__attribute__((weak)) volatile uint64_t native_legacy_swap_timeouts = 0;
+__attribute__((weak)) volatile uint32_t native_legacy_copy_n = 0;
+__attribute__((weak)) volatile uint64_t native_legacy_copy_ticks_total = 0;
+__attribute__((weak)) volatile uint64_t native_legacy_copy_ticks_last = 0;
+__attribute__((weak)) volatile uint64_t native_legacy_copy_ticks_max = 0;
+
+extern unsigned long gPhysBase;
+extern unsigned long gPhysSize;
+extern pmap_paddr_t avail_start;
+extern pmap_paddr_t avail_end;
+extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+static vm_offset_t planck_gicr_va = 0;
+static uint32_t planck_prev_tmr[8] = {0};
+static int planck_have_prev_tmr = 0;
+
+static uint32_t planck_rd32(vm_offset_t addr) {
+    uint32_t v = *(const volatile uint32_t *)(uintptr_t)addr;
+    __asm__ volatile("dmb ld" ::: "memory");
+    return v;
+}
+
+static uint32_t planck_read_user_u32(task_t tk, uint64_t va) {
+    if (!tk || !va || (va & 3ULL)) return 0;
+    vm_map_t map = get_task_map(tk);
+    if (!map) return 0;
+    pmap_t pm = vm_map_pmap(map);
+    if (!pm) return 0;
+    ppnum_t ppn = pmap_find_phys(pm, (addr64_t)va);
+    if (!ppn) return 0;
+    pmap_paddr_t pa = ptoa(ppn) | (pmap_paddr_t)(va & PAGE_MASK);
+    return *(const volatile uint32_t *)(uintptr_t)phystokv(pa);
+}
 
 struct proc; typedef struct proc *proc_t;
 extern char *proc_best_name(proc_t);
 extern int proc_pid(proc_t);
 extern task_t proc_task(proc_t);
+extern void *get_bsdtask_info(task_t);
 extern void proc_iterate(unsigned, int (*)(proc_t, void *), void *, int (*)(proc_t, void *), void *);
 #define PROC_RETURNED 0
 #define PROC_ALLPROCLIST (1U << 0)
@@ -1180,7 +2854,27 @@ extern void proc_iterate(unsigned, int (*)(proc_t, void *), void *, int (*)(proc
 static const char *const kTargets[] = {
     "launchd", "backboardd", "SpringBoard", "PreBoard", "runningboardd",
     "lsd", "keybagd", "cfprefsd", "containermanagerd", "com.apple.datami",
-    "securityd", "datamigrator"
+    "securityd", "datamigrator", "Spotlight", "InputUI", "kbd"
+};
+
+struct PlanckThrSnap {
+    unsigned idx;
+    unsigned flags;
+    int pri;
+    int last_cpu;
+    int chosen_cpu;
+    unsigned active;
+    uint64_t tid;
+    uint64_t w;
+    uint64_t c;
+    uint64_t kpc;
+    uint64_t klr;
+    uint64_t kslr;
+    uint64_t bt[4];
+    uint64_t upc;
+    uint64_t ulr;
+    uint64_t ux0;
+    uint64_t ux1;
 };
 
 static int planck_proc_filter(proc_t p, void *arg) {
@@ -1208,6 +2902,9 @@ static int planck_proc_inspect(proc_t p, void *arg) {
     unsigned st0 = 0; int pri0 = 0;
     uint64_t w0 = 0, c0 = 0, u0 = 0;
     uint64_t run_pc = 0, run_lr = 0;
+    int dump_all = (name && (!strcmp(name, "containermanagerd") || !strcmp(name, "SpringBoard") || !strcmp(name, "backboardd")));
+    struct PlanckThrSnap snaps[24];
+    unsigned nsnaps = 0;
     thread_t thread;
     queue_iterate(&task->threads, thread, thread_t, task_threads) {
         if (count++ >= 64) break;
@@ -1228,6 +2925,46 @@ static int planck_proc_inspect(proc_t p, void *arg) {
             c0 = (uint64_t)thread->continuation;
             if (thread->machine.upcb) u0 = (uint64_t)get_saved_state_pc(thread->machine.upcb);
         }
+        if ((dump_all || (flags & TH_RUN)) && nsnaps < 24) {
+            struct PlanckThrSnap *s = &snaps[nsnaps++];
+            memset(s, 0, sizeof(*s));
+            s->idx = count - 1;
+            s->flags = flags;
+            s->pri = thread->sched_pri;
+            processor_t lp = thread->last_processor;
+            processor_t cp = thread->chosen_processor;
+            s->last_cpu = lp ? lp->cpu_id : -1;
+            s->chosen_cpu = cp ? cp->cpu_id : -1;
+            s->active = (lp && lp->active_thread == thread) ? 1u : 0u;
+            s->tid = thread->thread_id;
+            s->w = (uint64_t)thread->wait_event;
+            s->c = (uint64_t)thread->continuation;
+            if (thread->machine.kpcb) {
+                s->kpc = (uint64_t)get_saved_state_pc(thread->machine.kpcb);
+                s->klr = (uint64_t)get_saved_state_lr(thread->machine.kpcb);
+            }
+            vm_offset_t kstk = thread->kernel_stack;
+            if (kstk) {
+                thread_kernel_state_t kst = thread_get_kernel_state(thread);
+                s->kslr = kst->machine.ss.lr;
+                uint64_t fp = kst->machine.ss.fp;
+                vm_offset_t ktop = kstk + kernel_stack_size;
+                for (unsigned bi = 0; bi < 4; ++bi) {
+                    if (fp < kstk || fp + 16 > ktop || (fp & 7ULL) != 0) break;
+                    const uint64_t *frame = (const uint64_t *)(uintptr_t)fp;
+                    uint64_t next_fp = frame[0];
+                    s->bt[bi] = frame[1];
+                    if (next_fp <= fp) break;
+                    fp = next_fp;
+                }
+            }
+            if (thread->machine.upcb) {
+                s->upc = (uint64_t)get_saved_state_pc(thread->machine.upcb);
+                s->ulr = (uint64_t)get_saved_state_lr(thread->machine.upcb);
+                s->ux0 = (uint64_t)get_saved_state_reg(thread->machine.upcb, 0);
+                s->ux1 = (uint64_t)get_saved_state_reg(thread->machine.upcb, 1);
+            }
+        }
         thread_unlock(thread);
         ml_set_interrupts_enabled(irq);
     }
@@ -1236,6 +2973,19 @@ static int planck_proc_inspect(proc_t p, void *arg) {
            name ? name : "?", pid, total, running, waiting, busy, st0, pri0,
            (unsigned long long)w0, (unsigned long long)c0, (unsigned long long)u0,
            (unsigned long long)run_pc, (unsigned long long)run_lr, slide);
+    for (unsigned si = 0; si < nsnaps; ++si) {
+        const struct PlanckThrSnap *s = &snaps[si];
+        printf("  PlanckThr: %s[%d] T%u tid=%llu st=%x pri=%d cpu=%d/%d act=%u W=%llx C=%llx kpc=%llx klr=%llx kslr=%llx bt=%llx,%llx,%llx,%llx upc=%llx ulr=%llx x0=%llx x1=%llx\n",
+               name ? name : "?", pid, s->idx, (unsigned long long)s->tid,
+               s->flags, s->pri, s->last_cpu, s->chosen_cpu, s->active,
+               (unsigned long long)s->w, (unsigned long long)s->c,
+               (unsigned long long)s->kpc, (unsigned long long)s->klr,
+               (unsigned long long)s->kslr,
+               (unsigned long long)s->bt[0], (unsigned long long)s->bt[1],
+               (unsigned long long)s->bt[2], (unsigned long long)s->bt[3],
+               (unsigned long long)s->upc, (unsigned long long)s->ulr,
+               (unsigned long long)s->ux0, (unsigned long long)s->ux1);
+    }
     return PROC_RETURNED;
 }
 
@@ -1266,6 +3016,92 @@ void planck_proc_dump(void) {
     static volatile uint32_t dump_busy = 0;
     if (__atomic_exchange_n(&dump_busy, 1, __ATOMIC_ACQUIRE)) return;
     printf("PlanckProc: === snapshot begin ===\n");
+    printf("PlanckMem: phys=0x%llx+0x%llx avail=[0x%llx..0x%llx]\n",
+           (unsigned long long)gPhysBase, (unsigned long long)gPhysSize,
+           (unsigned long long)avail_start, (unsigned long long)avail_end);
+    printf("PlanckCores: tmr=[%u,%u,%u,%u,%u,%u,%u,%u] sgi=[%u,%u,%u,%u,%u,%u,%u,%u]\n",
+           armcpu_core_timer[0], armcpu_core_timer[1], armcpu_core_timer[2], armcpu_core_timer[3],
+           armcpu_core_timer[4], armcpu_core_timer[5], armcpu_core_timer[6], armcpu_core_timer[7],
+           armcpu_core_sgi[0], armcpu_core_sgi[1], armcpu_core_sgi[2], armcpu_core_sgi[3],
+           armcpu_core_sgi[4], armcpu_core_sgi[5], armcpu_core_sgi[6], armcpu_core_sgi[7]);
+    printf("PlanckIrq: ph=[%u,%u,%u,%u,%u,%u,%u,%u] id=[%u,%u,%u,%u,%u,%u,%u,%u]\n",
+           armcpu_core_irq_phase[0], armcpu_core_irq_phase[1], armcpu_core_irq_phase[2], armcpu_core_irq_phase[3],
+           armcpu_core_irq_phase[4], armcpu_core_irq_phase[5], armcpu_core_irq_phase[6], armcpu_core_irq_phase[7],
+           armcpu_core_irq_id[0], armcpu_core_irq_id[1], armcpu_core_irq_id[2], armcpu_core_irq_id[3],
+           armcpu_core_irq_id[4], armcpu_core_irq_id[5], armcpu_core_irq_id[6], armcpu_core_irq_id[7]);
+    if (!planck_gicr_va) {
+        planck_gicr_va = ml_io_map(0x17a60000ul, 0x100000ul);
+    }
+    if (planck_gicr_va) {
+        printf("PlanckGicr:");
+        for (int c = 0; c < 8; ++c) {
+            vm_offset_t rd = planck_gicr_va + (vm_offset_t)c * 0x20000ul;
+            vm_offset_t sgi = rd + 0x10000ul;
+            uint32_t w = planck_rd32(rd + 0x14ul);
+            uint32_t en = planck_rd32(sgi + 0x100ul);
+            uint32_t p = planck_rd32(sgi + 0x200ul);
+            uint32_t a = planck_rd32(sgi + 0x300ul);
+            printf(" %d(%x/%x/%x/%x)", c, w, en, p, a);
+        }
+        printf("\n");
+    }
+    printf("PlanckSmp: step=[%u,%u,%u,%u,%u,%u,%u,%u] fail=[%u,%u,%u,%u,%u,%u,%u,%u] psci=[%d,%d,%d,%d,%d,%d,%d,%d]\n",
+           armcpu_smp_step[0], armcpu_smp_step[1], armcpu_smp_step[2], armcpu_smp_step[3],
+           armcpu_smp_step[4], armcpu_smp_step[5], armcpu_smp_step[6], armcpu_smp_step[7],
+           armcpu_smp_fail[0], armcpu_smp_fail[1], armcpu_smp_fail[2], armcpu_smp_fail[3],
+           armcpu_smp_fail[4], armcpu_smp_fail[5], armcpu_smp_fail[6], armcpu_smp_fail[7],
+           armcpu_smp_psci_rc[0], armcpu_smp_psci_rc[1], armcpu_smp_psci_rc[2], armcpu_smp_psci_rc[3],
+           armcpu_smp_psci_rc[4], armcpu_smp_psci_rc[5], armcpu_smp_psci_rc[6], armcpu_smp_psci_rc[7]);
+    printf("PlanckCpu:");
+    for (int c = 0; c < 8; ++c) {
+        processor_t pr = processor_array[c];
+        if (!pr) {
+            printf(" %d:null", c);
+        } else {
+            thread_t at = pr->active_thread;
+            printf(" %d:s%d/%llu", c, (int)pr->state, at ? (unsigned long long)at->thread_id : 0ULL);
+        }
+    }
+    printf("\n");
+    for (int c = 0; c < 8; ++c) {
+        processor_t pr = processor_array[c];
+        if (!pr || !pr->active_thread || pr->state == 0) continue;
+        thread_t at = pr->active_thread;
+        task_t tk = get_threadtask(at);
+        proc_t bp = tk ? (proc_t)get_bsdtask_info(tk) : NULL;
+        const char *bn = bp ? proc_best_name(bp) : "kernel";
+        uint64_t kpc = at->machine.kpcb ? (uint64_t)get_saved_state_pc(at->machine.kpcb) : 0ULL;
+        uint64_t upc = at->machine.upcb ? (uint64_t)get_saved_state_pc(at->machine.upcb) : 0ULL;
+        uint64_t kslr = at->kernel_stack ? thread_get_kernel_state(at)->machine.ss.lr : 0ULL;
+        int frozen = (planck_have_prev_tmr && armcpu_core_timer[c] == planck_prev_tmr[c] && armcpu_core_timer[c] > 0);
+        printf("  PlanckCpuAct[%d]%s: %s[%d] tid=%llu st=%x pri=%d kpc=%llx kslr=%llx upc=%llx",
+               c, frozen ? "*FRZ*" : "", bn ? bn : "?", bp ? proc_pid(bp) : 0, (unsigned long long)at->thread_id,
+               (unsigned)at->state, at->sched_pri, (unsigned long long)kpc,
+               (unsigned long long)kslr, (unsigned long long)upc);
+        if (frozen && upc && tk) {
+            uint32_t i0 = planck_read_user_u32(tk, upc - 4ULL);
+            uint32_t i1 = planck_read_user_u32(tk, upc);
+            uint32_t i2 = planck_read_user_u32(tk, upc + 4ULL);
+            uint32_t i3 = planck_read_user_u32(tk, upc + 8ULL);
+            printf(" insn=[%08x >%08x< %08x %08x]", i0, i1, i2, i3);
+        }
+        printf("\n");
+    }
+    for (int c = 0; c < 8; ++c) planck_prev_tmr[c] = armcpu_core_timer[c];
+    planck_have_prev_tmr = 1;
+    {
+        uint32_t cn = native_legacy_copy_n;
+        uint64_t avg_ms = cn ? ((native_legacy_copy_ticks_total / cn) / 19200ULL) : 0ULL;
+        uint64_t last_ms = native_legacy_copy_ticks_last / 19200ULL;
+        uint64_t max_ms = native_legacy_copy_ticks_max / 19200ULL;
+        printf("PlanckDispStat: to=%llu st=[%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u] maxq=%u copy(n=%u avg=%llums last=%llums max=%llums)\n",
+               (unsigned long long)native_legacy_swap_timeouts,
+               native_legacy_swapstat[0], native_legacy_swapstat[1], native_legacy_swapstat[2], native_legacy_swapstat[3],
+               native_legacy_swapstat[4], native_legacy_swapstat[5], native_legacy_swapstat[6], native_legacy_swapstat[7],
+               native_legacy_swapstat[8], native_legacy_swapstat[9], native_legacy_swapstat[10], native_legacy_swapstat[11],
+               native_legacy_swapstat[15], cn, (unsigned long long)avg_ms,
+               (unsigned long long)last_ms, (unsigned long long)max_ms);
+    }
     proc_iterate(PROC_ALLPROCLIST | PROC_NOWAITTRANS, planck_proc_inspect, NULL, planck_proc_filter, NULL);
     printf("PlanckProc: === snapshot end ===\n");
     __atomic_store_n(&dump_busy, 0, __ATOMIC_RELEASE);
@@ -1290,9 +3126,61 @@ while pj < len(pargs):
 pcmd += ['-Wall', '-Wextra', '-Wno-unused-parameter', '-mgeneral-regs-only', '-I', str(ROOT / '.cache/xnu-work/osfmk')]
 run(pcmd, cwd=pr['directory'])
 
+# Compile Stage 1 Adreno 630 GPU bring-up probe (gated by planck-gpu=<1..6>)
+_gh_ws = Path(os.environ['GITHUB_WORKSPACE']) if os.environ.get('GITHUB_WORKSPACE') else None
+_gpu_fw_cands = [
+    Path.home() / 'UniXNU-planck/firmware/a630_gmu.bin',
+    ROOT.parent / 'UniXNU-planck/firmware/a630_gmu.bin',
+    ROOT / 'firmware/a630_gmu.bin',
+    Path('/home/hacksynth/Projects/planck-android/device/huawei/planck/firmware/qcom/a630_gmu.bin'),
+]
+if _gh_ws is not None:
+    _gpu_fw_cands.insert(0, _gh_ws / 'device/firmware/a630_gmu.bin')
+gpu_fw_path = next((p for p in _gpu_fw_cands if p.is_file()), None)
+if gpu_fw_path is not None:
+    gpu_fw_bytes = gpu_fw_path.read_bytes()
+    require(len(gpu_fw_bytes) == 32768, f'Expected 32768-byte a630_gmu.bin, got {len(gpu_fw_bytes)}')
+    fw_lines = ['#pragma once', '#include <stdint.h>', '#define PLANCK_HAVE_A630_GMU_FW 1',
+                'static const uint8_t kPlanckA630GmuFw[32768] = {']
+    for off in range(0, len(gpu_fw_bytes), 16):
+        fw_lines.append('    ' + ', '.join(f'0x{b:02x}' for b in gpu_fw_bytes[off:off + 16]) + ',')
+    fw_lines.append('};')
+else:
+    fw_lines = ['#pragma once', '#include <stdint.h>', '#define PLANCK_HAVE_A630_GMU_FW 0',
+                'static const uint8_t kPlanckA630GmuFw[4] = {0, 0, 0, 0};']
+(OUT / 'PlanckA630GmuFw.h').write_text('\n'.join(fw_lines) + '\n')
+
+_gpu_cpp_cands = [
+    Path.home() / 'UniXNU-planck/drivers/PlanckGpuProbe.cpp',
+    ROOT.parent / 'UniXNU-planck/drivers/PlanckGpuProbe.cpp',
+    ROOT / 'drivers/PlanckGpuProbe.cpp',
+]
+if _gh_ws is not None:
+    _gpu_cpp_cands.insert(0, _gh_ws / 'device/drivers/PlanckGpuProbe.cpp')
+gpu_cpp = next((p for p in _gpu_cpp_cands if p.is_file()), None)
+require(gpu_cpp is not None, 'Missing PlanckGpuProbe.cpp; tried: ' + ', '.join(str(p) for p in _gpu_cpp_cands))
+gpu_obj = OUT / 'PlanckGpuProbe.o'
+gpu_cmd, gpu_args, gi = [], r_pmgr['arguments'], 0
+while gi < len(gpu_args):
+    v = gpu_args[gi]
+    if v == r_pmgr['file']:
+        gpu_cmd.append(str(gpu_cpp))
+    elif v in ('-o', '-MF', '-MT', '-MJ'):
+        if v == '-o':
+            gpu_cmd += ['-o', str(gpu_obj)]
+        gi += 1
+    elif v == '-Xclang' and gi + 1 < len(gpu_args) and gpu_args[gi + 1].startswith('-W'):
+        gi += 1
+    elif not v.startswith('-W'):
+        gpu_cmd.append(v)
+    gi += 1
+gpu_cmd += ['-Wall', '-Wextra', '-Wno-unused-parameter', '-mgeneral-regs-only',
+            '-I', str(OUT), '-I', str(ROOT / '.cache/xnu-work/osfmk')]
+run(gpu_cmd, cwd=r_pmgr['directory'])
+
 archive = OUT / 'libNativeLegacyDisplay.late.a'
 archive.unlink(missing_ok=True)
-run(['xcrun', 'ar', 'rcs', archive, late, pmgr_late, hid_late, OUT / 'original-bindings.o', probe_obj, proc_obj, gop_late, keyevents_late])
+run(['xcrun', 'ar', 'rcs', archive, late, pmgr_late, hid_late, OUT / 'original-bindings.o', probe_obj, proc_obj, gpu_obj, gop_late, keyevents_late])
 
 sources = [
     ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp',

@@ -1,44 +1,8 @@
-diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
-index 1111111..2222222 100644
---- a/iokit/KernelConfigTables.cpp
-+++ b/iokit/KernelConfigTables.cpp
-@@ -102,7 +102,14 @@
-     "     'IOClass'         = NativeUfs;"
-     "     'IOMatchCategory' = NativeUfsRoot;"
-     "     'IOProviderClass' = IOPlatformExpertDevice;"
-     "     'IOProbeScore'    = 500:32;"
-     "   }"
- #endif
-+    "   ,{"
-+    "     'IOClass'         = PlanckXhciBlock;"
-+    "     'IOMatchCategory' = PlanckXhciBlock;"
-+    "     'IOProviderClass' = IOResources;"
-+    "     'IOResourceMatch' = IOBSD;"
-+    "     'IOProbeScore'    = 1000:32;"
-+    "   }"
-     ")";
-diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
-index 1111111..2222222 100644
---- a/osfmk/console/serial_console.c
-+++ b/osfmk/console/serial_console.c
-@@ -260,6 +260,11 @@
- 	if (c == '\n') {
- 		_cnputc('\r', poll);
- 	}
-+	extern void planck_bootlog_putc(char c, int in_debugger);
-+	extern volatile int planck_screen_muted;
-+	planck_bootlog_putc(c, in_debugger ? 1 : 0);
- 
--	cons_ops[idx].putc(c, poll);
-+	if (!planck_screen_muted || in_debugger) {
-+		cons_ops[idx].putc(c, poll);
-+	}
- }
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
-index 1111111..2222222 100644
+index 353993c..a3acd59 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -942,5 +942,27 @@
+@@ -942,6 +942,28 @@ set_proc_name(struct image_params *imgp, proc_t p)
  	bcopy((caddr_t)imgp->ip_ndp->ni_cnd.cn_nameptr, (caddr_t)p->p_comm,
  	    (unsigned)imgp->ip_ndp->ni_cnd.cn_namelen);
  	p->p_comm[imgp->ip_ndp->ni_cnd.cn_namelen] = '\0';
@@ -66,7 +30,10 @@ index 1111111..2222222 100644
 +	}
  
  #if DEVELOPMENT || DEBUG
-@@ -8175,4 +8197,368 @@
+ 	/*
+@@ -8173,6 +8195,465 @@ static const char * init_programs[] = {
+  * 3		2		NA		/usr/appleinternal/sbin/launchd.development
+  * 4		3		1		/sbin/launchd
   */
 +void planck_diag_heartbeat(uint32_t secs);
 +void
@@ -93,6 +60,9 @@ index 1111111..2222222 100644
 +	extern volatile uint64_t armcpu_timer_interrupts;
 +	extern volatile uint64_t armcpu_ipi_sent;
 +	extern volatile uint64_t armcpu_ipi_interrupts;
++	extern volatile uint32_t armcpu_smp_step[8];
++	extern volatile uint32_t armcpu_smp_fail[8];
++	extern volatile int32_t armcpu_smp_psci_rc[8];
 +	printf("PlanckHB[t=%us]: smp=%u/%u irq=%llu ipi=%llu/%llu io=%u/%u(inf=%u,st=%u) fix=%u/%u vsync=%u disp(cli=%u swap=%u res=%u/%u xfer=%u/0x%x ret=%u) aks=%u/%u\n",
 +	    secs, armcpu_smp_running, armcpu_smp_requested, (unsigned long long)armcpu_timer_interrupts,
 +	    (unsigned long long)armcpu_ipi_sent, (unsigned long long)armcpu_ipi_interrupts,
@@ -102,6 +72,15 @@ index 1111111..2222222 100644
 +	    native_legacy_swap_validation_result, native_legacy_swap_validation_reason,
 +	    native_legacy_transfer_calls, (unsigned)native_legacy_transfer_status,
 +	    native_legacy_retirement_calls, native_aks_opens, native_aks_calls);
++	if (secs == 15 || (secs == 30 && armcpu_smp_requested && armcpu_smp_running < 7)) {
++		printf("PlanckSmp: step=[%u,%u,%u,%u,%u,%u,%u,%u] fail=[%u,%u,%u,%u,%u,%u,%u,%u] psci=[%d,%d,%d,%d,%d,%d,%d,%d]\n",
++		    armcpu_smp_step[0], armcpu_smp_step[1], armcpu_smp_step[2], armcpu_smp_step[3],
++		    armcpu_smp_step[4], armcpu_smp_step[5], armcpu_smp_step[6], armcpu_smp_step[7],
++		    armcpu_smp_fail[0], armcpu_smp_fail[1], armcpu_smp_fail[2], armcpu_smp_fail[3],
++		    armcpu_smp_fail[4], armcpu_smp_fail[5], armcpu_smp_fail[6], armcpu_smp_fail[7],
++		    armcpu_smp_psci_rc[0], armcpu_smp_psci_rc[1], armcpu_smp_psci_rc[2], armcpu_smp_psci_rc[3],
++		    armcpu_smp_psci_rc[4], armcpu_smp_psci_rc[5], armcpu_smp_psci_rc[6], armcpu_smp_psci_rc[7]);
++	}
 +}
 +
 +#if defined(XNU_OWNER_DATA_MOUNT) && XNU_OWNER_DATA_MOUNT && !(defined(XNU_BOOT_PROGRESS) && XNU_BOOT_PROGRESS)
@@ -261,6 +240,89 @@ index 1111111..2222222 100644
 +    "<key>com.apple.siriactionsd</key><true/>"
 +    "<key>com.apple.duetexpertd</key><true/>"
 +    "<key>com.apple.modelcatalogd</key><true/>"
++    "<key>com.apple.contextstored</key><true/>"
++    "<key>com.apple.cloudd</key><true/>"
++    "<key>com.apple.backupd</key><true/>"
++    "<key>com.apple.analyticsd</key><true/>"
++    "<key>com.apple.osanalyticshelper</key><true/>"
++    "<key>com.apple.softwareupdated</key><true/>"
++    "<key>com.apple.homed</key><true/>"
++    "<key>com.apple.assistantd</key><true/>"
++    "<key>com.apple.assistant_cdmd</key><true/>"
++    "<key>com.apple.geod</key><true/>"
++    "<key>com.apple.corespeechd</key><true/>"
++    "<key>com.apple.triald</key><true/>"
++    "<key>com.apple.akd</key><true/>"
++    "<key>com.apple.amsaccountsd</key><true/>"
++    "<key>com.apple.healthd</key><true/>"
++    "<key>com.apple.profiled</key><true/>"
++    "<key>com.apple.followupd</key><true/>"
++    "<key>com.apple.swcd</key><true/>"
++    "<key>com.apple.ind</key><true/>"
++    "<key>com.apple.symptomsd</key><true/>"
++    "<key>com.apple.dasd</key><true/>"
++    "<key>com.apple.apsd</key><true/>"
++    "<key>com.apple.fmflocatord</key><true/>"
++    "<key>com.apple.findmydeviced</key><true/>"
++    "<key>com.apple.fmfd</key><true/>"
++    "<key>com.apple.routined</key><true/>"
++    "<key>com.apple.remindd</key><true/>"
++    "<key>com.apple.ScreenTimeAgent</key><true/>"
++    "<key>com.apple.ManagedSettingsAgent</key><true/>"
++    "<key>com.apple.studentd</key><true/>"
++    "<key>com.apple.peopled</key><true/>"
++    "<key>com.apple.contactsd</key><true/>"
++    "<key>com.apple.chronod</key><true/>"
++    "<key>com.apple.liveactivitiesd</key><true/>"
++    "<key>com.apple.biomed</key><true/>"
++    "<key>com.apple.calaccessd</key><true/>"
++    "<key>com.apple.dmd</key><true/>"
++    "<key>com.apple.atc</key><true/>"
++    "<key>com.apple.misd</key><true/>"
++    "<key>com.apple.WirelessRadioManagerd</key><true/>"
++    "<key>com.apple.bluetoothuserd</key><true/>"
++    "<key>com.apple.callservicesd</key><true/>"
++    "<key>com.apple.mediaremoted</key><true/>"
++    "<key>com.apple.announced</key><true/>"
++    "<key>com.apple.askpermissiond</key><true/>"
++    "<key>com.apple.navd</key><true/>"
++    "<key>com.apple.seld</key><true/>"
++    "<key>com.apple.cdpd</key><true/>"
++    "<key>com.apple.donotdisturbd</key><true/>"
++    "<key>com.apple.transparencyd</key><true/>"
++    "<key>com.apple.syncdefaultsd</key><true/>"
++    "<key>com.apple.networkserviceproxy</key><true/>"
++    "<key>com.apple.audioaccessoryd</key><true/>"
++    "<key>com.apple.IMDPersistenceAgent</key><true/>"
++    "<key>com.apple.online-auth-agent</key><true/>"
++    "<key>com.apple.ProtectedCloudKeySyncing</key><true/>"
++    "<key>com.apple.CloudKeychainProxy</key><true/>"
++    "<key>com.apple.CircleJoinRequested</key><true/>"
++    "<key>com.apple.mobile.softwareupdated</key><true/>"
++    "<key>com.apple.OTACrashCopier</key><true/>"
++    "<key>com.apple.aggregated</key><true/>"
++    "<key>com.apple.audioanalyticsd</key><true/>"
++    "<key>com.apple.accessoryupdaterd</key><true/>"
++    "<key>com.apple.MobileInternetSharing</key><true/>"
++    "<key>com.apple.WirelessRadioManager</key><true/>"
++    "<key>com.apple.commcenter.mobile-helper</key><true/>"
++    "<key>com.apple.icloud.findmydeviced</key><true/>"
++    "<key>com.apple.icloud.fmfd</key><true/>"
++    "<key>com.apple.findmy.findmylocated</key><true/>"
++    "<key>com.apple.telephonyutilities.callservicesd</key><true/>"
++    "<key>com.apple.managedconfiguration.profiled</key><true/>"
++    "<key>com.apple.appstored</key><true/>"
++    "<key>com.apple.itunesstored</key><true/>"
++    "<key>com.apple.itunescloudd</key><true/>"
++    "<key>com.apple.gamed</key><true/>"
++    "<key>com.apple.searchd</key><true/>"
++    "<key>com.apple.assetsd</key><true/>"
++    "<key>com.apple.medialibraryd</key><true/>"
++    "<key>com.apple.watchlistd</key><true/>"
++    "<key>com.apple.suggestd</key><true/>"
++    "<key>com.apple.sociallayerd</key><true/>"
++    "<key>com.apple.voiced</key><true/>"
++    "<key>com.apple.IntelligentRoutingDaemon</key><true/>"
 +    "</dict></plist>\n";
 +
 +static const char planck_frontboard_plist[] =
@@ -435,7 +497,8 @@ index 1111111..2222222 100644
  void
  load_init_program(proc_t p)
  {
-@@ -8203,4 +8569,9 @@
+@@ -8202,6 +8683,11 @@ load_init_program(proc_t p)
+ 	int policy_error=sheng_boot_watchdog_policy(p, (uint64_t)scratch_addr);
  	if (policy_error) panic("sheng watchdog launch policy failed: %d", policy_error);
  	boot_progress_stage("temporary watchdog launch policy ready");
 +#else
@@ -445,13 +508,12 @@ index 1111111..2222222 100644
 +	}
  #endif
  #endif
+ #if CONFIG_MEMORYSTATUS
 diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
-index 1111111..2222222 100644
+index 760c339..98c4570 100644
 --- a/bsd/kern/kern_exit.c
 +++ b/bsd/kern/kern_exit.c
-@@ -1512,7 +1512,25 @@
- 	if (rv && strnstr(panic_on_eexit_pcomms, p->p_comm, sizeof(panic_on_eexit_pcomms))) {
- 		panic("%s: Process %s with pid %d exited on error with code 0x%x.",
+@@ -1514,6 +1514,24 @@ exit_with_reason(proc_t p, int rv, int *retval, boolean_t thread_can_terminate,
  		    __FUNCTION__, p->p_comm, proc_getpid(p), rv);
  	}
  #endif
@@ -475,11 +537,12 @@ index 1111111..2222222 100644
 +	}
  
  	/*
+ 	 * If a thread in this task has already
 diff --git a/iokit/Kernel/IOPlatformExpert.cpp b/iokit/Kernel/IOPlatformExpert.cpp
-index 1111111..2222222 100644
+index d0149a6..3b653b0 100644
 --- a/iokit/Kernel/IOPlatformExpert.cpp
 +++ b/iokit/Kernel/IOPlatformExpert.cpp
-@@ -384,7 +384,8 @@
+@@ -384,7 +384,8 @@ IOPlatformExpert::sleepKernel(void)
  #else
  //  PE_initialize_console(0, kPEDisableScreen);
  
@@ -489,7 +552,7 @@ index 1111111..2222222 100644
  
  //  PE_initialize_console(0, kPEEnableScreen);
  #endif
-@@ -982,18 +983,26 @@
+@@ -981,6 +982,11 @@ PEInitiatePanic(void)
  #endif // defined(__arm64__)
  }
  
@@ -501,12 +564,7 @@ index 1111111..2222222 100644
  int
  PEHaltRestartInternal(unsigned int type, uint32_t details)
  {
- 	IOPMrootDomain    *pmRootDomain;
- 	AbsoluteTime      deadline;
- 	thread_call_t     shutdown_hang;
- 	IORegistryEntry   *node;
- 	OSData            *data;
- 	uint32_t          timeout = kShutdownTimeout;
+@@ -993,6 +999,9 @@ PEHaltRestartInternal(unsigned int type, uint32_t details)
  	static boolean_t  panic_begin_called = FALSE;
  
  	if (type == kPEHaltCPU || type == kPERestartCPU || type == kPEUPSDelayHaltCPU) {
@@ -516,26 +574,42 @@ index 1111111..2222222 100644
  		/* If we're in the panic path, the locks and memory allocations required below
  		 *  could fail. So just try to reboot instead of risking a nested panic.
  		 */
-diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
-index 1111111..2222222 100644
---- a/osfmk/kern/debug.c
-+++ b/osfmk/kern/debug.c
-@@ -701,5 +701,10 @@
- {
- 	kern_return_t ret;
- 
-+	extern volatile int planck_screen_muted;
-+	extern void planck_draw_dot_at(uint32_t x0, uint32_t argb);
-+	planck_screen_muted = 0;
-+	planck_draw_dot_at(68, 0xffff0000u);
-+
- #if defined(__arm64__) && (DEVELOPMENT || DEBUG)
- 	if (!PE_arm_debug_and_trace_initialized()) {
+diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
+index 2f374b7..76fdd9f 100644
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -105,4 +105,11 @@ const char * gIOKernelConfigTables =
+     "     'IOProbeScore'    = 500:32;"
+     "   }"
+ #endif
++    "   ,{"
++    "     'IOClass'         = PlanckXhciBlock;"
++    "     'IOMatchCategory' = PlanckXhciBlock;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOResourceMatch' = IOBSD;"
++    "     'IOProbeScore'    = 1000:32;"
++    "   }"
+     ")";
+diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
+index a688021..eeb913b 100644
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -1856,6 +1856,10 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 	if ((memory_size != 0) && (mem_size > memory_size)) {
+ 		mem_size = memory_size;
+ 		max_mem_actual = memory_size;
++		gPhysSize = mem_size;
++#if !KASAN
++		real_phys_size = mem_size;
++#endif
+ 	} else {
+ 		max_mem_actual = mem_actual;
+ 	}
 diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
-index 1111111..2222222 100644
+index 45cc0d2..b1cab13 100644
 --- a/osfmk/arm64/cpu.c
 +++ b/osfmk/arm64/cpu.c
-@@ -312,6 +312,11 @@
+@@ -314,6 +314,11 @@ cpu_bootstrap(void)
  void
  cpu_sleep(void)
  {
@@ -547,7 +621,7 @@ index 1111111..2222222 100644
  	cpu_data_t     *cpu_data_ptr = getCpuDatap();
  
  	cpu_data_ptr->cpu_active_thread = current_thread();
-@@ -1025,6 +1030,11 @@
+@@ -1024,6 +1029,11 @@ __attribute__((noreturn))
  void
  ml_arm_sleep(void)
  {
@@ -559,3 +633,62 @@ index 1111111..2222222 100644
  	cpu_data_t              *cpu_data_ptr = getCpuDatap();
  
  	if (cpu_data_ptr == &BootCpuData) {
+diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
+index 715c545..bf82f4c 100644
+--- a/osfmk/console/serial_console.c
++++ b/osfmk/console/serial_console.c
+@@ -261,8 +261,13 @@ _cnputc(char c, bool poll)
+ 	if (c == '\n') {
+ 		_cnputc('\r', poll);
+ 	}
++	extern void planck_bootlog_putc(char c, int in_debugger);
++	extern volatile int planck_screen_muted;
++	planck_bootlog_putc(c, in_debugger ? 1 : 0);
+ 
+-	cons_ops[idx].putc(c, poll);
++	if (!planck_screen_muted || in_debugger) {
++		cons_ops[idx].putc(c, poll);
++	}
+ }
+ 
+ /**
+diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
+index e9daeed..cd09596 100644
+--- a/osfmk/kern/debug.c
++++ b/osfmk/kern/debug.c
+@@ -702,6 +702,11 @@ DebuggerTrapWithState(debugger_op db_op, const char *db_message, const char *db_
+ {
+ 	kern_return_t ret;
+ 
++	extern volatile int planck_screen_muted;
++	extern void planck_draw_dot_at(uint32_t x0, uint32_t argb);
++	planck_screen_muted = 0;
++	planck_draw_dot_at(68, 0xffff0000u);
++
+ #if defined(__arm64__) && (DEVELOPMENT || DEBUG)
+ 	if (!PE_arm_debug_and_trace_initialized()) {
+ 		/*
+diff --git a/osfmk/kern/processor.c b/osfmk/kern/processor.c
+index c69d246..db7ea49 100644
+--- a/osfmk/kern/processor.c
++++ b/osfmk/kern/processor.c
+@@ -611,8 +611,17 @@ pset_init(
+ 	 * No initial preferences or forced migrations, so use the least numbered
+ 	 * available idle core when picking amongst idle cores in a cluster.
+ 	 */
+-	pset->perfcontrol_cpu_preferred_bitmask = 0;
+-	pset->perfcontrol_cpu_migration_bitmask = 0;
++	{
++		extern boolean_t PE_parse_boot_argn(const char *arg_string, void *arg_ptr, int max_arg);
++		uint32_t planck_pcpu = 0;
++		if (PE_parse_boot_argn("pcpu", &planck_pcpu, sizeof(planck_pcpu)) && planck_pcpu != 0) {
++			pset->perfcontrol_cpu_preferred_bitmask = (cpumap_t)planck_pcpu;
++			pset->perfcontrol_cpu_migration_bitmask = (~(cpumap_t)planck_pcpu) & 0xffULL;
++		} else {
++			pset->perfcontrol_cpu_preferred_bitmask = 0;
++			pset->perfcontrol_cpu_migration_bitmask = 0;
++		}
++	}
+ 	pset->cpu_preferred_last_chosen = -1;
+ 
+ 	pset->stealable_rt_threads_earliest_deadline = UINT64_MAX;
