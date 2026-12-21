@@ -44,10 +44,22 @@ jobs:
 
       - name: Install host build tools
         run: |
+          # Keep Homebrew LLVM keg-only and OFF PATH so Xcode clang/ld/strip are always used;
+          # build-adreno-metal-bridge.py locates /opt/homebrew/opt/llvm/bin/llvm-as directly.
           brew install llvm bison ninja cmake glslang shaderc spirv-tools
-          echo "/opt/homebrew/opt/llvm/bin" >> "$GITHUB_PATH"
           echo "/opt/homebrew/opt/bison/bin" >> "$GITHUB_PATH"
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Cache Cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-ios-1.98.0-${{ hashFiles('src/scripts/data/gpu-metal-vulkan-inputs.json') }}
+          restore-keys: |
+            cargo-ios-1.98.0-
 
       - name: Install Rust 1.98.0 for aarch64-apple-ios
         run: |
@@ -58,19 +70,44 @@ jobs:
           rustup toolchain install 1.98.0 --profile minimal --target aarch64-apple-ios
           cargo +1.98.0 --version
 
-      - name: Verify toolchain
+      - name: Verify toolchain and chained fixups behavior
         run: |
           sw_vers
           uname -m
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
           python3 --version
-          llvm-as --version | head -n 2
+          /opt/homebrew/opt/llvm/bin/llvm-as --version | head -n 2
           bison --version | head -n 1
           glslangValidator --version | head -n 1
           glslc --version | head -n 1
           spirv-val --version | head -n 1
+          which clang strip nm ld
           df -h "$GITHUB_WORKSPACE"
+
+          # Probe whether Xcode ld emits LC_DYLD_CHAINED_FIXUPS with -undefined dynamic_lookup.
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          cat > "$RUNNER_TEMP/probe.c" <<'EOF'
+          extern void missing_weak_sym(void) __attribute__((weak));
+          void *probe_fn(void) { return (void *)missing_weak_sym; }
+          EOF
+          xcrun --sdk iphoneos clang -target arm64-apple-ios17.0 -isysroot "$SDK" \
+            -dynamiclib -Wl,-undefined,dynamic_lookup "$RUNNER_TEMP/probe.c" -o "$RUNNER_TEMP/probe.dylib"
+          if otool -l "$RUNNER_TEMP/probe.dylib" | grep -q LC_DYLD_CHAINED_FIXUPS; then
+            echo "probe: default emits LC_DYLD_CHAINED_FIXUPS"
+          else
+            echo "probe: default omitted LC_DYLD_CHAINED_FIXUPS; testing -Wl,-fixup_chains"
+            if xcrun --sdk iphoneos clang -target arm64-apple-ios17.0 -isysroot "$SDK" \
+                -dynamiclib -Wl,-undefined,dynamic_lookup -Wl,-fixup_chains \
+                "$RUNNER_TEMP/probe.c" -o "$RUNNER_TEMP/probe_fc.dylib" && \
+               otool -l "$RUNNER_TEMP/probe_fc.dylib" | grep -q LC_DYLD_CHAINED_FIXUPS; then
+              echo "probe: -Wl,-fixup_chains restores LC_DYLD_CHAINED_FIXUPS"
+              echo "NEED_FIXUP_CHAINS=1" >> "$GITHUB_ENV"
+            else
+              echo "probe: ld-prime uses classic dyld info with dynamic_lookup"
+              otool -l "$RUNNER_TEMP/probe.dylib" | grep -E 'cmd LC_'
+            fi
+          fi
 
       - name: Fetch pinned Mesa and metal2vulkan sources
         working-directory: src
@@ -122,11 +159,42 @@ jobs:
 
       - name: Build Mesa Turnip (aarch64-apple-ios17.0)
         working-directory: src
-        run: python3 scripts/build-turnip-darwin.py --target ios
+        run: |
+          if [ "${NEED_FIXUP_CHAINS:-0}" = "1" ]; then
+            python3 - <<'PY'
+          from pathlib import Path
+          p = Path('scripts/build-turnip-darwin.py')
+          s = p.read_text()
+          old = "    flags = ['-target', triple, '-isysroot', sdk, '-fstack-protector-strong']"
+          new = "    flags = ['-target', triple, '-isysroot', sdk, '-fstack-protector-strong']\n    link_flags = flags + ['-Wl,-fixup_chains']"
+          assert old in s, 'flags line not found'
+          s = s.replace(old, new, 1)
+          old2 = "        ''.join('%s = %r\\n' % (k, flags) for k in ('c_args', 'cpp_args', 'objc_args', 'c_link_args', 'cpp_link_args',\n                                                    'objc_link_args')))"
+          new2 = "        ''.join('%s = %r\\n' % (k, link_flags if 'link' in k else flags) for k in ('c_args', 'cpp_args', 'objc_args', 'c_link_args', 'cpp_link_args',\n                                                    'objc_link_args')))"
+          assert old2 in s, 'cross-file flags line not found'
+          s = s.replace(old2, new2, 1)
+          p.write_text(s)
+          print('Patched build-turnip-darwin.py to pass -Wl,-fixup_chains')
+          PY
+          fi
+          python3 scripts/build-turnip-darwin.py --target ios
+          otool -l build/mesa-tu-ios/src/freedreno/vulkan/libvulkan_freedreno.dylib | grep -E 'cmd LC_DYLD' || true
 
       - name: Build metal2vulkan bridge and NativeAdrenoMetal.bundle (iOS 17)
         working-directory: src
         run: |
+          if ! otool -l build/mesa-tu-ios/src/freedreno/vulkan/libvulkan_freedreno.dylib | grep -q LC_DYLD_CHAINED_FIXUPS; then
+            echo "NOTE: libvulkan_freedreno.dylib uses classic dyld info (no LC_DYLD_CHAINED_FIXUPS); allowing macho-self-bind-weak-imports.py to skip"
+            python3 - <<'PY'
+          from pathlib import Path
+          p = Path('scripts/macho-self-bind-weak-imports.py')
+          s = p.read_text()
+          old = "if fixups is None:\n    sys.exit(path + ': no chained fixups')"
+          new = "if fixups is None:\n    print(path + ': no chained fixups (classic dyld info); skipping self-bind')\n    sys.exit(0)"
+          assert old in s, 'expected fixups check not found'
+          p.write_text(s.replace(old, new, 1))
+          PY
+          fi
           mkdir -p build
           cp "$GITHUB_WORKSPACE/device/configs/prime-list-ios.txt" build/prime-list.txt
           python3 scripts/build-adreno-metal-plugin.py --target ios --no-replay

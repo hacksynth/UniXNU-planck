@@ -74,6 +74,7 @@ jobs:
         run: |
           ./unixnu defconfig planck_defconfig -D "$GITHUB_WORKSPACE/device"
           ./unixnu fetch -D "$GITHUB_WORKSPACE/device"
+          ./unixnu ipsw fetch KernelCache -D "$GITHUB_WORKSPACE/device"
           ./unixnu status -D "$GITHUB_WORKSPACE/device"
 
       - name: Build kernel
@@ -134,3 +135,7 @@ jobs:
             echo "- Kernel SHA-256: \`${KERNEL_SHA256:-not produced}\`"
             echo "- Only text logs and the kernel hash/header record are uploaded; the Apple-derived kernel image is not."
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Remove proprietary inputs
+        if: always()
+        run: rm -rf src/out/ipsw src/out/feeds

@@ -35,7 +35,12 @@ def sha(p):
 
 
 def find_llvm_objcopy():
-    for cand in ('/opt/unixnu-linux/llvm/bin/llvm-objcopy', shutil.which('llvm-objcopy')):
+    for cand in (
+        '/opt/unixnu-linux/llvm/bin/llvm-objcopy',
+        '/opt/homebrew/opt/llvm/bin/llvm-objcopy',
+        '/usr/local/opt/llvm/bin/llvm-objcopy',
+        shutil.which('llvm-objcopy'),
+    ):
         if cand and Path(cand).is_file():
             return str(cand)
     raise SystemExit('llvm-objcopy not found')
