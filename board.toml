@@ -129,6 +129,10 @@ text_fixups = [
   "dyld_shared_cache_arm64.03,28d6ae4,490932b028013b39fd7bc1a8,490932b03f013b39fd7bc1a8",
   "dyld_shared_cache_arm64.03,28d7b7c,4809329000813b39fd7bc1a8,480932901f813b39fd7bc1a8",
   "dyld_shared_cache_arm64.03,28d7ce0,2900805209c12339c0035fd6,290080521fc12339c0035fd6",
+  # Skip QuartzCore's 560-entry startup pipeline prewarm loop (0x189656528 -> 0x189656614):
+  # it blindly prewarms hardcoded Pb3a8/Pw30r/Pw40a specs (e.g. Pb3a8Xm_TlubA2Xhf_Isrc) whenever Apple3 is advertised,
+  # triggering metal2vulkan's Format/NotImplemented refusal and aborting backboardd before composition starts.
+  "dyld_shared_cache_arm64.03,28aa528,68825f38a800003480a745f9,3b000014a800003480a745f9",
 ]
 
 [payload.adt]
