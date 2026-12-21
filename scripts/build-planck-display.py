@@ -3143,6 +3143,11 @@ extern volatile uint32_t native_adreno_pass_count __attribute__((weak_import));
 extern volatile uint32_t native_adreno_pipe_count __attribute__((weak_import));
 extern char native_adreno_metal_rows[48][96] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_metal_rows_seq __attribute__((weak_import));
+extern volatile uint32_t native_adreno_fence_wait[8] __attribute__((weak_import));
+extern volatile uint32_t native_adreno_unstick[15] __attribute__((weak_import));
+extern volatile uint32_t native_adreno_stall[24] __attribute__((weak_import));
+extern volatile uint32_t native_adreno_stall_mem[59] __attribute__((weak_import));
+extern volatile uint32_t native_adreno_ring_pos[4] __attribute__((weak_import));
 
 extern unsigned long gPhysBase;
 extern unsigned long gPhysSize;
@@ -3542,6 +3547,21 @@ void planck_proc_dump(void) {
                     }
                 }
                 planck_print_gpu_methods("PlanckMetalOps");
+                if (&native_adreno_fence_wait != NULL && &native_adreno_stall != NULL &&
+                    &native_adreno_stall_mem != NULL && &native_adreno_ring_pos != NULL) {
+                    printf("PlanckMetalStall: fw=[%u,to=%u,f=%u,obs=%u,sub=%u,done=%u] rpos=[%x/%x sub=%u cmp=%u] st=[f=%u,n=%u,rbbm=%x,int=%x,flt=%x,rp=%x/%x] smmu=[fsr=%x,far=%x%08x,fsy=%x]\n",
+                           native_adreno_fence_wait[0], native_adreno_fence_wait[1],
+                           native_adreno_fence_wait[2], native_adreno_fence_wait[3],
+                           native_adreno_fence_wait[4], native_adreno_fence_wait[5],
+                           native_adreno_ring_pos[0], native_adreno_ring_pos[1],
+                           native_adreno_ring_pos[2], native_adreno_ring_pos[3],
+                           native_adreno_stall[0], native_adreno_stall[1],
+                           native_adreno_stall[2], native_adreno_stall[6],
+                           native_adreno_stall[7], native_adreno_stall[10],
+                           native_adreno_stall[11],
+                           native_adreno_stall_mem[0], native_adreno_stall_mem[2],
+                           native_adreno_stall_mem[1], native_adreno_stall_mem[3]);
+                }
                 if (&native_adreno_metal_rows_seq != NULL && native_adreno_metal_rows_seq > 0) {
                     for (unsigned ri = 0; ri < 48; ++ri) {
                         if (native_adreno_metal_rows[ri][0]) {

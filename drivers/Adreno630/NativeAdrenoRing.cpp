@@ -187,8 +187,11 @@ IOReturn NativeAdrenoRing::stallState(uint32_t *out)
         0x0210,0x0211,0x0212,0x0213,0x0201,0x0821,0x0825,0x0824,RingRptr,RingWptr,
         0x0928,0x0929,0x092a,0x092b,0x092c,0x092d,0x0a66,0x0a6d,0x0a70,0x0a74,0x0a71,0x0a72};
     if(!out)return kIOReturnBadArgument;
-    for(uint32_t i=0;i<NativeAdrenoRingStallWords;++i)
+    /* A6xx (including Adreno 630) has no BV thread; reading A7xx CP_BV_* (0x0a66..0x0a72) can wedge the AHB bus. */
+    const uint32_t count=generation_==6?16u:NativeAdrenoRingStallWords;
+    for(uint32_t i=0;i<count;++i)
         if(io_.read32(io_.cookie,regs[i],&out[i]))return poison();
+    for(uint32_t i=count;i<NativeAdrenoRingStallWords;++i)out[i]=0;
     return kIOReturnSuccess;
 }
 IOReturn NativeAdrenoRing::kick()
@@ -204,6 +207,8 @@ IOReturn NativeAdrenoRing::drainBus(uint32_t *ack)
     enum : uint32_t {GbifHalt = 0x3c45, GbifHaltAck = 0x3c46, ClientHalt = 1u, ArbHalt = 2u};
     if(!attached_ || poisoned_ || !ack)return kIOReturnNotReady;
     ack[0]=ack[1]=0;
+    /* Adreno 630 uses VBIF (no GBIF at 0x3c45/0x3c46); halting GBIF on a busy A6xx GPU hangs the CPU core on AHB. */
+    if(generation_==6)return kIOReturnSuccess;
     if(io_.write32(io_.cookie,GbifHalt,ClientHalt))return poison();
     for(unsigned i=0;i<20000 && !(ack[0]&ClientHalt);++i)if(io_.read32(io_.cookie,GbifHaltAck,&ack[0]))return poison();
     if(io_.write32(io_.cookie,GbifHalt,ClientHalt|ArbHalt))return poison();
@@ -620,6 +625,7 @@ IOReturn NativeAdrenoRing::busHalt(bool gx_off,unsigned spins)
 {
     enum : uint32_t {RbbmGbifHalt=0x0016,RbbmGbifHaltAck=0x0017,GbifHalt=0x3c45,GbifHaltAck=0x3c46,ClientHalt=1u,ArbHalt=2u};
     if(!attached_)return kIOReturnNotReady;
+    if(generation_==6)return kIOReturnSuccess;
     uint32_t ack=0;unsigned i=0;
     if(gx_off) {
         if(io_.write32(io_.cookie,RbbmGbifHalt,1))return kIOReturnIOError;

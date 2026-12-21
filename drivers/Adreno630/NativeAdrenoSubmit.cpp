@@ -726,8 +726,8 @@ void NativeAdrenoSubmit::noteStall(uint32_t observed,const NativeAdrenoRingClock
         (void)vm_->invalidateTlb();(void)stalled->kick();
         log(stall_fence,1,pending,r0&0xffff,w0);
     }
-    /* Still stopped well after that: the way a6xx drains the bus before a reset, which lets a write that was never acknowledged end. */
-    if(now && stage_due(stall_stage,1,pending,200000)) {
+    /* Still stopped well after that: the way a7xx drains GBIF before a reset. Adreno 630 uses VBIF (no GBIF), so skip drainBus on gen 6. */
+    if(now && stalled->generation()!=6 && stage_due(stall_stage,1,pending,200000)) {
         uint32_t ack[2]={};
         native_adreno_unstick[4]=native_adreno_unstick[4]+1;native_adreno_unstick[7]=stall_fence;stall_stage=3;
         const uint32_t r0=stalled->readPointer(),w0=stalled->writePointer()&0xffff;
@@ -748,21 +748,30 @@ void NativeAdrenoSubmit::noteStall(uint32_t observed,const NativeAdrenoRingClock
     const NativeAdrenoVm *space=job && job->vm?job->vm:vm_;
     if(!stalled->ibBefore(words[8],&ib,&size))peekIb(space,ib,size,words[12],&native_adreno_stall_mem[4]);
     else peekFetch(space,(uint64_t)words[11]<<32|words[10],&native_adreno_stall_mem[4]);
-    if(!stalled->ibBefore(words[16],&ib,&size))peekIb(space,ib,size,words[18],&native_adreno_stall_mem[4+17]);
-    else peekFetch(space,(uint64_t)words[11]<<32|words[17],&native_adreno_stall_mem[4+17]);   /* BV IB1 base: the low word only */
-    peekFetch(space,(uint64_t)words[21]<<32|words[20],&native_adreno_stall_mem[4+34]);
+    if(stalled->generation()!=6) {
+        if(!stalled->ibBefore(words[16],&ib,&size))peekIb(space,ib,size,words[18],&native_adreno_stall_mem[4+17]);
+        else peekFetch(space,(uint64_t)words[11]<<32|words[17],&native_adreno_stall_mem[4+17]);   /* BV IB1 base: the low word only */
+        peekFetch(space,(uint64_t)words[21]<<32|words[20],&native_adreno_stall_mem[4+34]);
+    }
     {
         uint64_t brIb=(uint64_t)words[11]<<32|words[10],bvIb=(uint64_t)words[11]<<32|words[17];
         if(!stalled->ibBefore(words[8],&ib,&size))brIb=ib;
-        if(!stalled->ibBefore(words[16],&ib,&size))bvIb=ib;
+        if(stalled->generation()!=6 && !stalled->ibBefore(words[16],&ib,&size))bvIb=ib;
         native_adreno_stall_mem[55]=job?(uint32_t)job->vm_next:0;
         native_adreno_stall_mem[56]=(uint32_t)space->handleAt(brIb);
-        native_adreno_stall_mem[57]=(uint32_t)space->handleAt(bvIb);
-        native_adreno_stall_mem[58]=(uint32_t)space->handleAt((uint64_t)words[21]<<32|words[20]);
+        native_adreno_stall_mem[57]=stalled->generation()!=6?(uint32_t)space->handleAt(bvIb):0;
+        native_adreno_stall_mem[58]=stalled->generation()!=6?(uint32_t)space->handleAt((uint64_t)words[21]<<32|words[20]):0;
     }
     for(uint32_t i=0;i<NativeAdrenoRingStallWords;++i)native_adreno_stall[2+i]=words[i];
     native_adreno_stall[1]=stall_timeouts;
     native_adreno_stall[0]=next;
+    static uint32_t stall_prints=0;
+    if(stall_prints<12) {
+        ++stall_prints;
+        IOLog("PlanckGpuStall: fence=%u pend=%llums rbbm=0x%x int0=0x%x hwflt=0x%x rp=%x/%x ib1=%llx rem=%x fsr=%x far=%llx fsy=%x\n",
+              next,(unsigned long long)(pending/1000),words[0],words[4],words[5],words[8],words[9],
+              ((uint64_t)words[11]<<32)|words[10],words[12],fault[0],((uint64_t)fault[2]<<32)|fault[1],fault[3]);
+    }
 }
 IOReturn NativeAdrenoSubmit::wait(uint32_t fence,const NativeAdrenoRingClock *clock,
     uint32_t timeout_us)
