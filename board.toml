@@ -32,6 +32,7 @@ archives = [
   "build-libpthread-kernel.py",
   "build-planck-shim.py",
   "build-planck-display.py",
+  "build-planck-adreno630.py",
 ]
 
 # The prelink pins are the fajita values for the unchanged 21H461 kernelcache.

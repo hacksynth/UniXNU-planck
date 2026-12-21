@@ -2537,18 +2537,14 @@ __attribute__((noreturn, noinline)) void native_legacy_backend_guard(unsigned sl
           (unsigned)native_legacy_transfer_status);
 }
 
-// Optional GPU/DPU weak_import hooks (absent on CPU-rendered planck GOP)
+// Optional GPU/DPU weak_import hooks not defined by Adreno630
 volatile uint32_t native_ufs_dpu_state = 0;
 uint32_t native_ufs_dpu_map(unsigned, const uint64_t *, unsigned) { return 0; }
-bool native_adreno_fences(uint32_t *, uint32_t *) { return false; }
-bool native_adreno_fences_detail(uint32_t *, uint32_t *, uint32_t *) { return false; }
 bool native_adreno_surface_fence(uint64_t, uint64_t, uint64_t, void *) { return false; }
 void native_adreno_register_display_wake(void (*)(void *), void *) {}
 void native_adreno_arm_display_watch(uint32_t, uint32_t, uint32_t, bool) {}
 void native_adreno_disarm_display_watch(void) {}
-int native_gpu_trace_enabled(void) { return 0; }
-void native_gpu_trace_record(uint32_t, uint32_t, const uint64_t *, uint32_t) {}
-int native_ram_block_gpu_addon(const uint8_t **, uint64_t *) { return 0; }
+__attribute__((weak)) int native_ram_block_gpu_addon(const uint8_t **, uint64_t *) { return 0; }
 
 // AppleKeyStoreState callbacks
 volatile uint32_t native_keyevents_stage, native_keyevents_refused_opens;
@@ -3126,61 +3122,9 @@ while pj < len(pargs):
 pcmd += ['-Wall', '-Wextra', '-Wno-unused-parameter', '-mgeneral-regs-only', '-I', str(ROOT / '.cache/xnu-work/osfmk')]
 run(pcmd, cwd=pr['directory'])
 
-# Compile Stage 1 Adreno 630 GPU bring-up probe (gated by planck-gpu=<1..6>)
-_gh_ws = Path(os.environ['GITHUB_WORKSPACE']) if os.environ.get('GITHUB_WORKSPACE') else None
-_gpu_fw_cands = [
-    Path.home() / 'UniXNU-planck/firmware/a630_gmu.bin',
-    ROOT.parent / 'UniXNU-planck/firmware/a630_gmu.bin',
-    ROOT / 'firmware/a630_gmu.bin',
-    Path('/home/hacksynth/Projects/planck-android/device/huawei/planck/firmware/qcom/a630_gmu.bin'),
-]
-if _gh_ws is not None:
-    _gpu_fw_cands.insert(0, _gh_ws / 'device/firmware/a630_gmu.bin')
-gpu_fw_path = next((p for p in _gpu_fw_cands if p.is_file()), None)
-if gpu_fw_path is not None:
-    gpu_fw_bytes = gpu_fw_path.read_bytes()
-    require(len(gpu_fw_bytes) == 32768, f'Expected 32768-byte a630_gmu.bin, got {len(gpu_fw_bytes)}')
-    fw_lines = ['#pragma once', '#include <stdint.h>', '#define PLANCK_HAVE_A630_GMU_FW 1',
-                'static const uint8_t kPlanckA630GmuFw[32768] = {']
-    for off in range(0, len(gpu_fw_bytes), 16):
-        fw_lines.append('    ' + ', '.join(f'0x{b:02x}' for b in gpu_fw_bytes[off:off + 16]) + ',')
-    fw_lines.append('};')
-else:
-    fw_lines = ['#pragma once', '#include <stdint.h>', '#define PLANCK_HAVE_A630_GMU_FW 0',
-                'static const uint8_t kPlanckA630GmuFw[4] = {0, 0, 0, 0};']
-(OUT / 'PlanckA630GmuFw.h').write_text('\n'.join(fw_lines) + '\n')
-
-_gpu_cpp_cands = [
-    Path.home() / 'UniXNU-planck/drivers/PlanckGpuProbe.cpp',
-    ROOT.parent / 'UniXNU-planck/drivers/PlanckGpuProbe.cpp',
-    ROOT / 'drivers/PlanckGpuProbe.cpp',
-]
-if _gh_ws is not None:
-    _gpu_cpp_cands.insert(0, _gh_ws / 'device/drivers/PlanckGpuProbe.cpp')
-gpu_cpp = next((p for p in _gpu_cpp_cands if p.is_file()), None)
-require(gpu_cpp is not None, 'Missing PlanckGpuProbe.cpp; tried: ' + ', '.join(str(p) for p in _gpu_cpp_cands))
-gpu_obj = OUT / 'PlanckGpuProbe.o'
-gpu_cmd, gpu_args, gi = [], r_pmgr['arguments'], 0
-while gi < len(gpu_args):
-    v = gpu_args[gi]
-    if v == r_pmgr['file']:
-        gpu_cmd.append(str(gpu_cpp))
-    elif v in ('-o', '-MF', '-MT', '-MJ'):
-        if v == '-o':
-            gpu_cmd += ['-o', str(gpu_obj)]
-        gi += 1
-    elif v == '-Xclang' and gi + 1 < len(gpu_args) and gpu_args[gi + 1].startswith('-W'):
-        gi += 1
-    elif not v.startswith('-W'):
-        gpu_cmd.append(v)
-    gi += 1
-gpu_cmd += ['-Wall', '-Wextra', '-Wno-unused-parameter', '-mgeneral-regs-only',
-            '-I', str(OUT), '-I', str(ROOT / '.cache/xnu-work/osfmk')]
-run(gpu_cmd, cwd=r_pmgr['directory'])
-
 archive = OUT / 'libNativeLegacyDisplay.late.a'
 archive.unlink(missing_ok=True)
-run(['xcrun', 'ar', 'rcs', archive, late, pmgr_late, hid_late, OUT / 'original-bindings.o', probe_obj, proc_obj, gpu_obj, gop_late, keyevents_late])
+run(['xcrun', 'ar', 'rcs', archive, late, pmgr_late, hid_late, OUT / 'original-bindings.o', probe_obj, proc_obj, gop_late, keyevents_late])
 
 sources = [
     ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp',
