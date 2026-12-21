@@ -39,6 +39,7 @@
 
 #include "AdrenoPM4.h"
 #include "NativeAdrenoABI.h"
+#include "NativeAdrenoMemory.h"
 #include "NativeAdrenoGpuContext.h"
 #include "NativeAdrenoRing.h"
 #include "NativeAdrenoCpInit.h"
@@ -66,8 +67,9 @@ IOReturn native_adreno_publish(NativeAdrenoVm *, NativeAdrenoSubmit *, NativeAdr
                                const NativeAdrenoAbiDeviceInfo *, uint32_t input_bits,
                                uint32_t output_bits);
 IOService *native_adreno_published_service();
-extern uint32_t native_adreno_wc_enabled;
-extern uint32_t native_adreno_owned_coherent;
+extern volatile uint32_t native_adreno_wc_enabled;
+extern volatile uint32_t native_adreno_owned_coherent;
+extern volatile uint32_t native_adreno_io_coherent;
 
 void native_adreno_accelerator_static_init(void) __asm__("__GLOBAL__sub_I_NativeAdrenoAccelerator.cpp");
 IOService *native_adreno_accelerator_allocate(void);
@@ -942,9 +944,9 @@ static bool uc_selftest(IOService *svc, const NativeAdrenoAbiDeviceInfo &expecte
     NativeAdrenoAbiDeviceInfo info{};
     rc = uc_call(uc, NativeAdrenoMethodQuery, nullptr, &params);
     IOReturn rc2 = uc_call(uc, NativeAdrenoMethodGetDeviceInfo, nullptr, &info);
-    printf("PlanckGpu: [M11] uc query rc=0x%x(abi=%u in=%u out=%u) devinfo rc=0x%x(chip=0x%x gmem=0x%x@0x%llx hbb=%u)\n",
-           static_cast<unsigned>(rc), params.abi_version, params.input_bits, params.output_bits,
-           static_cast<unsigned>(rc2), info.chip_id, info.gmem_bytes,
+    printf("PlanckGpu: [M11] uc query rc=0x%x(abi=%u flags=0x%x in=%u out=%u) devinfo rc=0x%x(chip=0x%x flags=0x%x gmem=0x%x@0x%llx hbb=%u)\n",
+           static_cast<unsigned>(rc), params.abi_version, params.flags, params.input_bits, params.output_bits,
+           static_cast<unsigned>(rc2), info.chip_id, info.flags, info.gmem_bytes,
            static_cast<unsigned long long>(info.gmem_base), info.highest_bank_bit);
 
     NativeAdrenoAbiBoAlloc alloc{ 4096, 12, 0 };
@@ -1031,6 +1033,84 @@ static bool uc_selftest(IOService *svc, const NativeAdrenoAbiDeviceInfo &expecte
 // ---------------------------------------------------------------------------
 // Stage 2 M12: Load IOGPUFamily + Register AGXAccelerator (IOAcceleratorES)
 // ---------------------------------------------------------------------------
+// Hardware 2-way IO-coherence probe (CPU dirty write -> GPU CP_MEM_TO_MEM read,
+// and GPU CP_MEM_WRITE -> CPU cached read without cache maintenance) through an
+// IOMMU_CACHE (writeback=1, shareability=3) mapping on Adreno 630.
+static bool coherence_probe(NativeAdrenoVm *vm, unsigned output_bits) {
+    NativeAdrenoMemory mem;
+    if (mem.allocate(4096, output_bits, true, 4096) != kIOReturnSuccess ||
+        !mem.mapping() || !mem.spanCount()) {
+        printf("PlanckGpu: [M11] COH probe alloc failed\n");
+        return false;
+    }
+    const uint64_t pa = mem.spans()[0].physical;
+    volatile uint32_t *cached = reinterpret_cast<volatile uint32_t *>(mem.mapping());
+    cached[0] = 0x11110630u;
+    cached[1] = 0x22220630u;
+    cached[2] = 0x33330630u;
+    __asm__ volatile("dsb ish" ::: "memory");
+
+    // Map into GPU SMMU as Write-Back Inner-Shareable (IOMMU_CACHE); vm->map cleans
+    // initial values to DRAM while native_adreno_io_coherent is still 0.
+    constexpr uint64_t kCohIova = 0x18000000ull;
+    uint64_t mh = 0;
+    IOReturn mrc = vm->map(&mem, 0, kCohIova, 3u, 1u, 3u, &mh);
+    if (mrc != kIOReturnSuccess) {
+        printf("PlanckGpu: [M11] COH probe map failed rc=0x%x\n", static_cast<unsigned>(mrc));
+        mem.release();
+        return false;
+    }
+
+    // Create an uncached DRAM view strictly for diagnostic comparison after the test.
+    IOMemoryMap *uc_map = nullptr;
+    volatile uint32_t *dram = nullptr;
+    if (IODeviceMemory *dm = IODeviceMemory::withRange(pa, 4096)) {
+        uc_map = dm->map(kIOMapAnywhere | kIOMapWriteCombineCache);
+        dm->release();
+        if (uc_map) dram = reinterpret_cast<volatile uint32_t *>(uc_map->getVirtualAddress());
+    }
+
+    // Warm clean cache line for cached[2], then dirty cached[0] in CPU L1 without cleaning.
+    volatile uint32_t warm = cached[2];
+    (void)warm;
+    cached[0] = 0xCAFE0630u;
+    __asm__ volatile("dsb ish" ::: "memory");
+
+    // Direct ring submit: CP_MEM_TO_MEM (copy [0] -> [1]) + CP_MEM_WRITE (0xBEEF0630 -> [2]).
+    uint32_t pkts[10] = {};
+    bool built = (AdrenoPM4Type7(0x73, 5, &pkts[0]) == AdrenoPM4Success &&
+                  AdrenoPM4Type7(0x3d, 3, &pkts[6]) == AdrenoPM4Success);
+    pkts[1] = 0u;
+    pkts[2] = static_cast<uint32_t>(kCohIova + 4u);
+    pkts[3] = static_cast<uint32_t>((kCohIova + 4u) >> 32);
+    pkts[4] = static_cast<uint32_t>(kCohIova + 0u);
+    pkts[5] = static_cast<uint32_t>((kCohIova + 0u) >> 32);
+    pkts[7] = static_cast<uint32_t>(kCohIova + 8u);
+    pkts[8] = static_cast<uint32_t>((kCohIova + 8u) >> 32);
+    pkts[9] = 0xBEEF0630u;
+
+    uint32_t fence = 0, seen = 0;
+    IOReturn src = built ? g_ring->submit(pkts, 10, &fence) : kIOReturnError;
+    IOReturn wrc = (src == kIOReturnSuccess) ? g_ring->wait(fence, &g_rclock, 200000, &seen) : src;
+    __asm__ volatile("dmb ish" ::: "memory");
+
+    const uint32_t c1 = cached[1];
+    const uint32_t c2 = cached[2];
+    const uint32_t d0 = dram ? dram[0] : 0u;
+    const uint32_t d1 = dram ? dram[1] : 0u;
+    const uint32_t d2 = dram ? dram[2] : 0u;
+    const bool ok = (wrc == kIOReturnSuccess && c1 == 0xCAFE0630u && c2 == 0xBEEF0630u);
+
+    printf("PlanckGpu: [M11] COH probe rc=0x%x/0x%x c1=0x%x(want 0xcafe0630) c2=0x%x(want 0xbeef0630) dram=[0x%x,0x%x,0x%x] -> %s\n",
+           static_cast<unsigned>(src), static_cast<unsigned>(wrc),
+           c1, c2, d0, d1, d2, ok ? "COHERENT" : "NON-COHERENT");
+
+    if (uc_map) uc_map->release();
+    (void)vm->unmap(mh);
+    (void)mem.release();
+    return ok;
+}
+
 static bool register_metal_accelerator() {
     kern_return_t kr = OSKextLoadKextWithIdentifier("com.apple.iokit.IOGPUFamily");
     if (kr != KERN_SUCCESS) {
@@ -1493,8 +1573,20 @@ void run_probe(uint32_t mode) {
     if (!g_irq_attached || !nop_ok) return;
     if (mode < 11) return;
 
-    // ---- M11: native_adreno_publish (A630 DeviceInfo) + UserClient IB Self-Test ----
-    static const NativeAdrenoAbiDeviceInfo kA630DevInfo = {
+    // ---- M11: IO-coherence probe + native_adreno_publish (A630 DeviceInfo) + UserClient IB Self-Test ----
+    NativeAdrenoVm *vm = NativeAdrenoGpuContextVm();
+    g_submit = new NativeAdrenoSubmit;
+    g_timer  = new NativeAdrenoTimer;
+    if (!vm || !g_submit || !g_timer) { printf("PlanckGpu: [M11] alloc submit/timer failed\n"); return; }
+
+    unsigned coh_arg = 1; // 1=auto via HW probe, 2=force on, 0=off
+    PE_parse_boot_argn("planck-gpu-coh", &coh_arg, sizeof(coh_arg));
+    bool coh_hw = (coh_arg == 1) ? coherence_probe(vm, gpu_ctx.output_bits) : false;
+    bool coh_on = (coh_arg == 2) || (coh_arg == 1 && coh_hw);
+    native_adreno_io_coherent = coh_on ? 1u : 0u;
+    native_adreno_owned_coherent = coh_on ? 1u : 0u;
+
+    static NativeAdrenoAbiDeviceInfo kA630DevInfo = {
         0x06030002u,            // chip_id: Adreno 630 rev 2 (Turnip GPU id 630)
         0x00100000u,            // gmem_bytes: 1 MiB
         0x01000000ull,          // gmem_base: 16 MiB (matches UCHE_GMEM_RANGE_MIN)
@@ -1508,11 +1600,10 @@ void run_probe(uint32_t mode) {
         NativeAdrenoDeviceClientIova,
         0u
     };
+    kA630DevInfo.flags = NativeAdrenoDeviceClientIova | (coh_on ? NativeAdrenoDeviceCachedCoherent : 0u);
+    printf("PlanckGpu: [M11] coh_arg=%u hw=%u -> io_coherent=%u owned_coherent=%u dev_flags=0x%x\n",
+           coh_arg, coh_hw ? 1u : 0u, native_adreno_io_coherent, native_adreno_owned_coherent, kA630DevInfo.flags);
 
-    NativeAdrenoVm *vm = NativeAdrenoGpuContextVm();
-    g_submit = new NativeAdrenoSubmit;
-    g_timer  = new NativeAdrenoTimer;
-    if (!vm || !g_submit || !g_timer) { printf("PlanckGpu: [M11] alloc submit/timer failed\n"); return; }
     IOReturn sub_rc = g_submit->attach(vm, g_ring);
     IOReturn tim_rc = g_timer->attach(&g_tio, NativeAdrenoTimeCp);
     IOReturn pub_rc = native_adreno_publish(vm, g_submit, g_ring, &g_rclock,

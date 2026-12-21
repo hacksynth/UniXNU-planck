@@ -46,7 +46,20 @@ jobs:
       # (native-aes-personality, zzz-boot-progress, ...). Merge the upstream
       # series into the device directory so the tree sees the full series.
       - name: Merge upstream XNU patches into device patches
-        run: cp src/patches/xnu/*.patch device/patches/xnu/
+        run: |
+          cp src/patches/xnu/*.patch device/patches/xnu/
+          # Pass-2 of build-xnu-4k-baseline.sh reverses LATE_PATCH before re-applying.
+          # zzz-planck-xhci-personality.patch layers on top of zzz-boot-progress.patch
+          # in bsd/kern/bsd_init.c, so it must be reversed first.
+          python3 -c '
+          from pathlib import Path
+          p = Path("src/scripts/build-xnu-4k-baseline.sh")
+          s = p.read_text()
+          old = "for LATE_PATCH in \"$ROOT/patches/xnu/zzz-boot-progress.patch\""
+          new = "for LATE_PATCH in \"$ROOT/patches/xnu/zzz-planck-xhci-personality.patch\" \"$ROOT/patches/xnu/zzz-boot-progress.patch\""
+          assert old in s, "LATE_PATCH marker not found"
+          p.write_text(s.replace(old, new, 1))
+          '
 
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
         with:

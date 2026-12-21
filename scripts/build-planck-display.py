@@ -537,7 +537,10 @@ static const uint8_t kPlanckHidReportDescriptor[] = {
       0x75,0x08,0x95,0x01,0x81,0x03,
       0x19,0x00,0x29,0x65,0x15,0x00,0x25,0x65,
       0x75,0x08,0x95,0x06,0x81,0x00,
-      // Report 2: Consumer buttons (bit0=Menu/Home, bit1=Power, bit2=Vol+, bit3=Vol-)
+    0xc0,
+    // Consumer Control Application Collection (Usage Page 0x0C, Usage 0x01)
+    // Report 2: bit0=Menu/Home(0x40), bit1=Power(0x30), bit2=Vol+(0xE9), bit3=Vol-(0xEA)
+    0x05,0x0c,0x09,0x01,0xa1,0x01,
       0x85,0x02,0x05,0x0c,0x09,0x40,0x09,0x30,0x09,0xe9,0x09,0xea,
       0x15,0x00,0x25,0x01,
       0x75,0x01,0x95,0x04,0x81,0x02,
@@ -1425,6 +1428,166 @@ static bool poll_frame(uint8_t *out_count, int *out_ids, uint16_t *out_x, uint16
 }
 } // namespace planck_touch
 
+// SDM850 (MateBook E 2019 / planck) SPMI PMIC Arbiter v5 hardware button reader:
+//   core   = 0x0c440000 (VERSION@0x0, FEATURES@0x4, APID->PPID map @ 0x900 + 4*apid)
+//   cnfg   = 0x0c40a000 (APID owner table @ 0x700 + 4*apid)
+//   obsrvr = 0x0e600000 (EE=0 read-only observer channels @ 0x80 * apid)
+//   chnls  = 0x0c600000 (RW channels @ 0x10000 * apid, used only if APPS owns PON)
+// Buttons from sdm850-huawei-matebook-e-2019.dts + pm8998.dtsi:
+//   Power    : pm8998_pon   (SID 0, periph 0x08 -> PPID 0x008) reg 0x10 bit 0 (active high)
+//   Vol Down : pm8998_pon   (SID 0, periph 0x08 -> PPID 0x008) reg 0x10 bit 1 (active high)
+//   Vol Up   : pm8998_gpios pin 6 (SID 0, periph 0xc5 -> PPID 0x0c5) reg 0x10 bit 0 (active low)
+namespace planck_spmi {
+static uintptr_t g_core = 0;
+static uintptr_t g_cnfg = 0;
+static uintptr_t g_obsrvr = 0;
+static uintptr_t g_pon_rw = 0;
+static int g_pon_apid = -1;
+static int g_volup_apid = -1;
+static uint8_t g_pon_owner = 0xffu;
+static uint8_t g_volup_owner = 0xffu;
+static uint8_t g_pon_rev2 = 1u;
+static bool g_pon_ok = false;
+static bool g_volup_ok = false;
+static bool g_volup_seen_high = false;
+
+static bool read_byte(int apid, uint8_t reg, uint8_t *out) {
+    using namespace planck_touch;
+    if (!g_obsrvr || !out || apid < 0 || apid >= 512) return false;
+    uintptr_t ch = g_obsrvr + static_cast<uintptr_t>(apid) * 0x80ul;
+    uint32_t cmd = (1u << 27) | (static_cast<uint32_t>(reg) << 4); // PMIC_ARB_OP_EXT_READL, bc=0
+    wr32(ch + 0x00u, cmd);
+    uint64_t dl = now_ticks() + (tick_freq() / 1000ULL) + 1ULL; // 1ms timeout
+    while (now_ticks() < dl) {
+        uint32_t st = rd32(ch + 0x08u);
+        if (st & 1u) {
+            if (st & 0x0eu) return false; // FAILURE / DENIED / DROPPED
+            *out = static_cast<uint8_t>(rd32(ch + 0x18u) & 0xffu);
+            return true;
+        }
+        __asm__ volatile("yield");
+    }
+    return false;
+}
+
+static bool write_pon_byte(uint8_t reg, uint8_t val) {
+    using namespace planck_touch;
+    if (!g_pon_rw || g_pon_owner != 0u) return false;
+    wr32(g_pon_rw + 0x10u, static_cast<uint32_t>(val)); // PMIC_ARB_WDATA0
+    uint32_t cmd = (0u << 27) | (static_cast<uint32_t>(reg) << 4); // PMIC_ARB_OP_EXT_WRITEL, bc=0
+    wr32(g_pon_rw + 0x00u, cmd);
+    uint64_t dl = now_ticks() + (tick_freq() / 1000ULL) + 1ULL;
+    while (now_ticks() < dl) {
+        uint32_t st = rd32(g_pon_rw + 0x08u);
+        if (st & 1u) return (st & 0x0eu) == 0u;
+        __asm__ volatile("yield");
+    }
+    return false;
+}
+
+static bool init(void) {
+    using namespace planck_touch;
+    g_core = ml_io_map(0x0c440000ul, 0x2000ul);
+    g_cnfg = ml_io_map(0x0c40a000ul, 0x1000ul);
+    g_obsrvr = ml_io_map(0x0e600000ul, 0x10000ul);
+    if (!g_core || !g_cnfg || !g_obsrvr) {
+        printf("PlanckBtn: SPMI map failed\n");
+        return false;
+    }
+    uint32_t ver = rd32(g_core + 0x0000u);
+    uint32_t apid_count = rd32(g_core + 0x0004u) & 0x7ffu;
+    if (ver < 0x50000000u || ver >= 0x70000000u) {
+        printf("PlanckBtn: unexpected SPMI ver=0x%x\n", ver);
+        return false;
+    }
+    if (apid_count == 0u || apid_count > 512u) apid_count = 512u;
+    for (uint32_t i = 0; i < apid_count; ++i) {
+        uint32_t v = rd32(g_core + 0x900u + 4u * i);
+        if (!v) continue;
+        uint16_t ppid = static_cast<uint16_t>((v >> 8) & 0xfffu);
+        uint8_t owner = static_cast<uint8_t>(rd32(g_cnfg + 0x700u + 4u * i) & 0x7u);
+        if (ppid == 0x008u && (g_pon_apid < 0 || owner == 0u)) {
+            g_pon_apid = static_cast<int>(i);
+            g_pon_owner = owner;
+        } else if (ppid == 0x0c5u && (g_volup_apid < 0 || owner == 0u)) {
+            g_volup_apid = static_cast<int>(i);
+            g_volup_owner = owner;
+        }
+    }
+    uint8_t pon_rev = 0, pon_type = 0, pon_sub = 0, pon_rt = 0, pon_c1 = 0, pon_c2 = 0;
+    bool pon_rd = false;
+    if (g_pon_apid >= 0) {
+        pon_rd = read_byte(g_pon_apid, 0x04u, &pon_type) && read_byte(g_pon_apid, 0x10u, &pon_rt);
+        read_byte(g_pon_apid, 0x01u, &pon_rev);
+        read_byte(g_pon_apid, 0x05u, &pon_sub);
+        read_byte(g_pon_apid, 0x5au, &pon_c1);
+        read_byte(g_pon_apid, 0x5bu, &pon_c2);
+        g_pon_rev2 = pon_rev;
+        g_pon_ok = pon_rd && (pon_type == 0x01u);
+        if (g_pon_ok && g_pon_owner == 0u) {
+            g_pon_rw = ml_io_map(0x0c600000ul + static_cast<uintptr_t>(g_pon_apid) * 0x10000ul, 0x1000ul);
+        }
+    }
+    uint8_t vu_type = 0, vu_en = 0, vu_rt = 0;
+    bool vu_rd = false;
+    if (g_volup_apid >= 0) {
+        vu_rd = read_byte(g_volup_apid, 0x04u, &vu_type) &&
+                read_byte(g_volup_apid, 0x46u, &vu_en) &&
+                read_byte(g_volup_apid, 0x10u, &vu_rt);
+        g_volup_ok = vu_rd && (vu_type == 0x10u) && ((vu_en & 0x80u) != 0u);
+        g_volup_seen_high = g_volup_ok && ((vu_rt & 0x01u) != 0u);
+    }
+    printf("PlanckBtn: SPMI ver=0x%x apids=%u pon(apid=%d ee=%u t=0x%x s=0x%x r=0x%x rt=0x%x ctl=0x%x/0x%x ok=%u) volup(apid=%d ee=%u t=0x%x en=0x%x rt=0x%x ok=%u)\n",
+           ver, apid_count, g_pon_apid, g_pon_owner, pon_type, pon_sub, pon_rev, pon_rt, pon_c1, pon_c2,
+           g_pon_ok ? 1u : 0u, g_volup_apid, g_volup_owner, vu_type, vu_en, vu_rt, g_volup_ok ? 1u : 0u);
+    return g_pon_ok || g_volup_ok;
+}
+
+static uint8_t poll_mask(void) {
+    uint8_t mask = 0;
+    if (g_pon_ok) {
+        uint8_t rt = 0;
+        if (read_byte(g_pon_apid, 0x10u, &rt)) {
+            if (rt & 0x01u) mask |= 0x02u; // bit1 = Power (0x30)
+            if (rt & 0x02u) mask |= 0x08u; // bit3 = Vol-  (0xEA)
+        }
+    }
+    if (g_volup_ok) {
+        uint8_t rt = 0;
+        if (read_byte(g_volup_apid, 0x10u, &rt)) {
+            if (rt & 0x01u) {
+                g_volup_seen_high = true;
+            } else if (g_volup_seen_high) {
+                mask |= 0x04u; // bit2 = Vol+ (0xE9), active low
+            }
+        }
+    }
+    return mask;
+}
+} // namespace planck_spmi
+
+extern "C" void planck_spmi_prepare_ps_hold(int shutdown) {
+    using namespace planck_spmi;
+    using namespace planck_touch;
+    if (!g_pon_ok || !g_pon_rw || g_pon_owner != 0u) {
+        printf("PlanckPower: PS_HOLD skip (ok=%u rw=%p ee=%u)\n",
+               g_pon_ok ? 1u : 0u, reinterpret_cast<void *>(g_pon_rw), g_pon_owner);
+        return;
+    }
+    const uint8_t en_reg = (g_pon_rev2 == 0u) ? 0x5au : 0x5bu;
+    uint8_t en_v = 0, ctl_v = 0;
+    bool r1 = read_byte(g_pon_apid, en_reg, &en_v);
+    bool w1 = r1 && write_pon_byte(en_reg, static_cast<uint8_t>(en_v & ~0x80u));
+    spin_us(500);
+    bool r2 = read_byte(g_pon_apid, 0x5au, &ctl_v);
+    uint8_t new_ctl = static_cast<uint8_t>((ctl_v & ~0x0fu) | (shutdown ? 4u : 7u));
+    bool w2 = r2 && write_pon_byte(0x5au, new_ctl);
+    bool r3 = read_byte(g_pon_apid, en_reg, &en_v);
+    bool w3 = r3 && write_pon_byte(en_reg, static_cast<uint8_t>(en_v | 0x80u));
+    printf("PlanckPower: PS_HOLD en_reg=0x%x ctl=0x%x->0x%x ok=%u/%u/%u\n",
+           en_reg, ctl_v, new_ctl, w1 ? 1u : 0u, w2 ? 1u : 0u, w3 ? 1u : 0u);
+}
+
 class PlanckHidInput : public IOHIDDevice {
     OSDeclareDefaultStructors(PlanckHidInput)
     IOWorkLoop *inputLoop = nullptr;
@@ -1432,6 +1595,15 @@ class PlanckHidInput : public IOHIDDevice {
     IOTimerEventSource *touchTimer = nullptr;
     IORegistryEntry *cachedDriver = nullptr;
     bool touchInited = false;
+    bool touchReady = false;
+    bool btnInited = false;
+    bool btnReady = false;
+    uint8_t homeBit = 0;
+    uint8_t hwBtnMask = 0;
+    uint8_t btnRawPrev = 0;
+    uint8_t btnStable = 0;
+    uint32_t btnPollDiv = 0;
+    uint32_t btnEvCount = 0;
     int prevIds[PLANCK_TOUCH_FINGERS] = { -1, -1, -1, -1, -1, -1, -1, -1, -1, -1 };
     uint16_t prevX[PLANCK_TOUCH_FINGERS] = {};
     uint16_t prevY[PLANCK_TOUCH_FINGERS] = {};
@@ -1632,9 +1804,39 @@ class PlanckHidInput : public IOHIDDevice {
         }
         if (!self->touchInited) {
             self->touchInited = true;
-            if (!planck_touch::init()) {
-                return; // Stop polling if hardware touch init failed
+            self->touchReady = planck_touch::init();
+        }
+        if (!self->btnInited) {
+            self->btnInited = true;
+            self->btnReady = planck_spmi::init();
+        }
+        if (!self->touchReady && !self->btnReady) {
+            return;
+        }
+        if (self->btnReady && ((self->btnPollDiv++ % 3u) == 0u)) {
+            uint8_t raw = planck_spmi::poll_mask();
+            if (raw == self->btnRawPrev) {
+                if (self->btnStable < 2u) self->btnStable++;
+            } else {
+                self->btnRawPrev = raw;
+                self->btnStable = 1u;
             }
+            if (self->btnStable >= 2u && raw != self->hwBtnMask) {
+                self->hwBtnMask = raw;
+                if (raw != 0u) self->unlockDone = true;
+                uint8_t rep[2] = { 2u, static_cast<uint8_t>(self->homeBit | self->hwBtnMask) };
+                IOReturn brc = self->sendBytes(rep, sizeof(rep));
+                self->btnEvCount++;
+                if (self->btnEvCount <= 40u || (self->btnEvCount % 20u) == 0u) {
+                    printf("PlanckBtn: ev #%u mask=0x%x (pwr=%u vol+=%u vol-=%u) rc=0x%x\n",
+                           self->btnEvCount, raw, (raw >> 1) & 1u, (raw >> 2) & 1u, (raw >> 3) & 1u,
+                           (unsigned)brc);
+                }
+            }
+        }
+        if (!self->touchReady) {
+            source->setTimeoutMS(16);
+            return;
         }
         planck_touch::g_poll_count++;
         if ((planck_touch::g_poll_count % 1500u) == 0u && planck_touch::g_stat_prints < 12u) {
@@ -1727,7 +1929,8 @@ class PlanckHidInput : public IOHIDDevice {
         }
 
         if (self->phase == 1) {
-            const uint8_t down[2] = { 2, 1 };
+            self->homeBit = 1u;
+            const uint8_t down[2] = { 2, static_cast<uint8_t>(self->homeBit | self->hwBtnMask) };
             self->lastHomeDown = self->sendBytes(down, sizeof(down));
             self->phase = 2;
             source->setTimeoutMS(100);
@@ -1735,7 +1938,8 @@ class PlanckHidInput : public IOHIDDevice {
         }
 
         if (self->phase == 2) {
-            const uint8_t up[2] = { 2, 0 };
+            self->homeBit = 0u;
+            const uint8_t up[2] = { 2, static_cast<uint8_t>(self->homeBit | self->hwBtnMask) };
             self->lastHomeUp = self->sendBytes(up, sizeof(up));
             self->swipeStep = 0;
             self->lastSwipeRc = kIOReturnSuccess;
@@ -2682,7 +2886,42 @@ static void planck_keystore_probe(void) {
            native_aks_state_enabled() ? 1u : 0u, native_aks_lock_state());
 }
 
+void planck_spmi_prepare_ps_hold(int shutdown);
+void planck_bootlog_putc(char c, int in_debugger);
+
+static int planck_halt_restart(unsigned int type) {
+    if (type != kPEHaltCPU && type != kPEUPSDelayHaltCPU &&
+        type != kPERestartCPU && type != kPEPanicRestartCPU) {
+        return 0;
+    }
+    const bool is_halt = (type == kPEHaltCPU || type == kPEUPSDelayHaltCPU);
+    planck_screen_muted = 0;
+    printf("PlanckPower: haltRestart type=%u (%s)\n", type, is_halt ? "POWER_OFF" : "RESET");
+    planck_spmi_prepare_ps_hold(is_halt ? 1 : 0);
+    planck_bootlog_putc('\n', 1);
+    // Let USB-C SSD commit the flushed BOOTLOG.TXT sectors before PSCI cuts power.
+    uint64_t freq = 19200000ULL, t0 = 0, t1 = 0;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+    if (!freq) freq = 19200000ULL;
+    __asm__ volatile("mrs %0, cntpct_el0" : "=r"(t0));
+    do {
+        __asm__ volatile("yield");
+        __asm__ volatile("mrs %0, cntpct_el0" : "=r"(t1));
+    } while (t1 - t0 < freq / 50ULL);
+    const uint64_t fid = is_halt ? 0x84000008ULL : 0x84000009ULL; // PSCI SYSTEM_OFF / SYSTEM_RESET
+    register uint64_t x0 __asm__("x0") = fid;
+    register uint64_t x1 __asm__("x1") = 0;
+    register uint64_t x2 __asm__("x2") = 0;
+    register uint64_t x3 __asm__("x3") = 0;
+    __asm__ volatile("smc #0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x3) : "memory");
+    printf("PlanckPower: PSCI 0x%llx returned 0x%llx\n",
+           (unsigned long long)fid, (unsigned long long)x0);
+    planck_bootlog_putc('\n', 1);
+    for (;;) { __asm__ volatile("wfe"); }
+}
+
 void native_legacy_display_probe(void) {
+    PE_halt_restart = planck_halt_restart;
     if (native_legacy_stage) return;
     native_legacy_stage = 1;
     void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
@@ -2721,6 +2960,7 @@ void planck_pmgr_probe(void);
 void planck_hid_input_probe(void);
 
 void native_legacy_display_late_probe(void) {
+    PE_halt_restart = planck_halt_restart;
     planck_pmgr_probe();
     planck_keystore_probe();
     {
