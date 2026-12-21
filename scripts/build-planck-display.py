@@ -60,12 +60,35 @@ require(candidate is not None,
         + ', '.join(str(p) for p in _candidates))
 old = candidate.read_bytes()
 old_image = macho(old)
-names = {n: v for v, group in exports(old, old_image).items() for n in group}
+
+
+def _try_read(va, n):
+    try:
+        at = backed_offset(old_image['segments'], va, n, len(old))
+        return old[at:at + n]
+    except Exception:
+        return None
+
+
+# Prelinked kernel.macho uses --slide=-0x1000000; raw IPSW kernelcache.decompressed is unslid (+0x1000000).
+va_bias = 0
+for _cand_bias in (0, 0x1000000):
+    _raw = _try_read(0xfffffff00577b324 + _cand_bias, 12)
+    if _raw and len(_raw) == 12:
+        _a, _b, _c = struct.unpack('<3I', _raw)
+        if _a & 0x9f00001f == 0x90000008 and _b & 0xffc003ff == 0x91000108 and _c == 0x91004108:
+            va_bias = _cand_bias
+            break
+names = {n: v - va_bias for v, group in exports(old, old_image).items() for n in group}
 
 
 def read(va, n):
-    at = backed_offset(old_image['segments'], va, n, len(old))
+    at = backed_offset(old_image['segments'], va + va_bias, n, len(old))
     return old[at:at + n]
+
+
+def read_ptrs(va, count):
+    return tuple((v - va_bias if v else 0) for v in struct.unpack(f'<{count}Q', read(va, count * 8)))
 
 
 def vptr(pc):
@@ -93,7 +116,7 @@ require(branch(0xfffffff0057865fc) == 0xfffffff00577b510 and
         branch(0xfffffff005786630) == 0xfffffff00577b55c,
         'Legacy -> Service -> Framebuffer constructor/destructor chain mismatch')
 
-legacy = struct.unpack('<358Q', read(legacy_vptr, 358 * 8))
+legacy = read_ptrs(legacy_vptr, 358)
 require(all(legacy) and read(legacy_vptr + 358 * 8, 24) == bytes(24),
         'Expected 358-slot IOMobileFramebufferLegacy vtable')
 pure = [i for i, va in enumerate(legacy) if va == names['___cxa_pure_virtual']]
@@ -417,11 +440,11 @@ bindings.update({
 for slot in (320, 321):
     name = pentries[slot]
     require('9ApplePMGR' in name, f'Expected ApplePMGR AON method at slot {slot}: {name}')
-    bindings[name] = struct.unpack_from('<Q', read(0xfffffff005ce26d8 + slot * 8, 8))[0]
+    bindings[name] = read_ptrs(0xfffffff005ce26d8 + slot * 8, 1)[0]
 
 # Generate OriginalHidDeviceABI.h and PlanckHidInput.cpp (virtual IOHIDDevice under IOHIDResource for 21H461)
 hid_vptr = 0xfffffff005d045c0
-hid_methods = struct.unpack('<207Q', read(hid_vptr, 207 * 8))
+hid_methods = read_ptrs(hid_vptr, 207)
 require(hid_methods[181] == 0xfffffff004add0c4 and
         read(0xfffffff004ad94f8, 16) == bytes.fromhex('fd7bbfa9fd0300912bd90094489100f0'),
         'Exact 21H461 IOHIDDevice ABI check')
