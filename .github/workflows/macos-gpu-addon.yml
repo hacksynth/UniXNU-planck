@@ -1,0 +1,173 @@
+name: macOS GPU addon (Turnip + Metal plugin)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+  HOMEBREW_NO_ENV_HINTS: 1
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  gpu-addon:
+    runs-on: macos-26
+    timeout-minutes: 180
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+
+    steps:
+      - name: Check out UniXNU (with AdrenoMetal & AdrenoPM4 submodules)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: UniXNU/UniXNU
+          ref: 7b1237932be1c66c85b39ddb702e1473deb1cc3b
+          submodules: recursive
+          path: src
+          persist-credentials: false
+
+      - name: Check out planck
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: device
+          persist-credentials: false
+
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: "3.13"
+
+      - name: Install host build tools
+        run: |
+          brew install llvm bison ninja cmake glslang shaderc spirv-tools
+          echo "/opt/homebrew/opt/llvm/bin" >> "$GITHUB_PATH"
+          echo "/opt/homebrew/opt/bison/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Install Rust 1.98.0 for aarch64-apple-ios
+        run: |
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none
+          fi
+          export PATH="$HOME/.cargo/bin:$PATH"
+          rustup toolchain install 1.98.0 --profile minimal --target aarch64-apple-ios
+          cargo +1.98.0 --version
+
+      - name: Verify toolchain
+        run: |
+          sw_vers
+          uname -m
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          python3 --version
+          llvm-as --version | head -n 2
+          bison --version | head -n 1
+          glslangValidator --version | head -n 1
+          glslc --version | head -n 1
+          spirv-val --version | head -n 1
+          df -h "$GITHUB_WORKSPACE"
+
+      - name: Fetch pinned Mesa and metal2vulkan sources
+        working-directory: src
+        run: |
+          python3 - <<'PY'
+          import json, subprocess, sys
+          from pathlib import Path
+
+          root = Path.cwd()
+          def run(*cmd):
+              print('+', ' '.join(str(c) for c in cmd), flush=True)
+              subprocess.run([str(c) for c in cmd], check=True)
+
+          def checkout(path, pin):
+              path.mkdir(parents=True, exist_ok=True)
+              run('git', 'init', '-q', path)
+              urls = [u for u in (pin.get('mirror'), pin.get('repository')) if u]
+              last_err = None
+              for url in urls:
+                  try:
+                      run('git', '-C', path, 'fetch', '--depth=1', url, pin['commit'])
+                      run('git', '-C', path, 'checkout', '--detach', 'FETCH_HEAD')
+                      return
+                  except subprocess.CalledProcessError as e:
+                      last_err = e
+              raise last_err
+
+          translator = json.loads((root / 'scripts/data/gpu-metal-vulkan-inputs.json').read_text())['translator']
+          checkout(root / '.cache/gpu-reference/metal2vulkan', translator)
+
+          pins = json.loads((root / 'scripts/data/adreno-compiler-inputs.json').read_text())
+          mesa = root / '.cache/mesa-work'
+          checkout(mesa, pins['mesa'])
+          for patch in pins['patches']:
+              run('git', '-C', mesa, 'apply', root / patch)
+
+          sys.path.insert(0, str(root / 'scripts'))
+          from mesa_patch_identity import validate_recorded_patches
+          validate_recorded_patches(root, mesa, pins)
+          print('PASS: Mesa and metal2vulkan pinned sources verified', flush=True)
+          PY
+
+      - name: Create Mesa Python build venv
+        working-directory: src
+        run: |
+          python3 -m venv .cache/mesa-venv
+          .cache/mesa-venv/bin/python -m pip install --upgrade pip
+          .cache/mesa-venv/bin/python -m pip install -r scripts/requirements-adreno-compiler.txt
+
+      - name: Build Mesa Turnip (aarch64-apple-ios17.0)
+        working-directory: src
+        run: python3 scripts/build-turnip-darwin.py --target ios
+
+      - name: Build metal2vulkan bridge and NativeAdrenoMetal.bundle (iOS 17)
+        working-directory: src
+        run: |
+          mkdir -p build
+          cp "$GITHUB_WORKSPACE/device/configs/prime-list-ios.txt" build/prime-list.txt
+          python3 scripts/build-adreno-metal-plugin.py --target ios --no-replay
+
+      - name: Pack kernel.macho.gpuaddon (NGPUADD2)
+        working-directory: src
+        run: |
+          OUT="$RUNNER_TEMP/gpu-addon-out"
+          mkdir -p "$OUT"
+          python3 scripts/make-gpu-addon.py --publish \
+            --prime-list "$GITHUB_WORKSPACE/device/configs/prime-list-ios.txt" \
+            "$OUT/kernel.macho.gpuaddon"
+          cp build/adreno-metal-plugin/trust.json "$OUT/trust.json"
+          cp build/adreno-metal-plugin/NativeAdrenoMetal.bundle/gpu-build.json "$OUT/gpu-build.json"
+          shasum -a 256 "$OUT/kernel.macho.gpuaddon" | tee "$OUT/gpu-addon.sha256"
+          ls -lh "$OUT"
+          cat "$OUT/trust.json"
+
+      - name: Upload GPU addon artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: unixnu-planck-gpu-addon
+          path: ${{ runner.temp }}/gpu-addon-out
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Summary
+        if: always()
+        run: |
+          OUT="$RUNNER_TEMP/gpu-addon-out"
+          {
+            echo "## planck Stage 3 GPU addon (iPadOS 17.7.11 / Adreno 630)"
+            echo
+            if [ -f "$OUT/gpu-addon.sha256" ]; then
+              echo "- \`kernel.macho.gpuaddon\` SHA-256: \`$(cut -d' ' -f1 "$OUT/gpu-addon.sha256")\`"
+              echo "- Size: \`$(stat -f '%z bytes' "$OUT/kernel.macho.gpuaddon")\`"
+              echo
+              echo '```json'
+              cat "$OUT/trust.json"
+              echo '```'
+            else
+              echo "- Build did not produce \`kernel.macho.gpuaddon\`."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -2544,7 +2544,41 @@ bool native_adreno_surface_fence(uint64_t, uint64_t, uint64_t, void *) { return 
 void native_adreno_register_display_wake(void (*)(void *), void *) {}
 void native_adreno_arm_display_watch(uint32_t, uint32_t, uint32_t, bool) {}
 void native_adreno_disarm_display_watch(void) {}
-__attribute__((weak)) int native_ram_block_gpu_addon(const uint8_t **, uint64_t *) { return 0; }
+
+extern unsigned long gPhysBase;
+extern unsigned long gPhysSize;
+extern vm_offset_t ml_static_ptovirt(vm_offset_t paddr);
+
+// Hand off /chosen/memory-map/GpuAddon (loaded by DarwinBoot from kernel.macho.gpuaddon)
+// to kern_exec.c native_gpu_addon_prepare() when boot-arg gpu-addon=1 is active.
+int native_ram_block_gpu_addon(const uint8_t **data, uint64_t *bytes) {
+    if (!data || !bytes) return 0;
+    *data = nullptr;
+    *bytes = 0;
+    IORegistryEntry *map = IORegistryEntry::fromPath("/chosen/memory-map", gIODTPlane);
+    if (!map) return 0;
+    OSData *range = OSDynamicCast(OSData, map->getProperty("GpuAddon"));
+    uint64_t physical = 0, size = 0;
+    if (range && range->getLength() == 16) {
+        memcpy(&physical, range->getBytesNoCopy(), 8);
+        memcpy(&size, static_cast<const uint8_t *>(range->getBytesNoCopy()) + 8, 8);
+    }
+    map->release();
+    if (!size || size > (UINT64_C(64) << 20) || (physical & 4095) ||
+        physical < gPhysBase || size > gPhysSize || physical - gPhysBase > gPhysSize - size) {
+        if (size) {
+            printf("PlanckGpuAddon: reject phys=0x%llx size=%llu (phys=[0x%lx,+0x%lx])\n",
+                   (unsigned long long)physical, (unsigned long long)size, gPhysBase, gPhysSize);
+        }
+        return 0;
+    }
+    *data = reinterpret_cast<const uint8_t *>(ml_static_ptovirt(static_cast<vm_offset_t>(physical)));
+    if (!*data) return 0;
+    *bytes = size;
+    printf("PlanckGpuAddon: handoff phys=0x%llx size=%llu va=%p\n",
+           (unsigned long long)physical, (unsigned long long)size, *data);
+    return 1;
+}
 
 // AppleKeyStoreState callbacks
 volatile uint32_t native_keyevents_stage, native_keyevents_refused_opens;
@@ -2809,6 +2843,16 @@ __attribute__((weak)) volatile uint32_t native_legacy_copy_n = 0;
 __attribute__((weak)) volatile uint64_t native_legacy_copy_ticks_total = 0;
 __attribute__((weak)) volatile uint64_t native_legacy_copy_ticks_last = 0;
 __attribute__((weak)) volatile uint64_t native_legacy_copy_ticks_max = 0;
+__attribute__((weak)) volatile int native_gpu_addon_files = -1;
+__attribute__((weak)) volatile int native_gpu_addon_written = 0;
+__attribute__((weak)) volatile int native_gpu_addon_same = 0;
+__attribute__((weak)) volatile int native_gpu_addon_failed = 0;
+__attribute__((weak)) volatile int native_gpu_addon_error = 0;
+__attribute__((weak)) volatile int native_gpu_addon_stage = 0;
+__attribute__((weak)) volatile int native_gpu_addon_status = -1;
+__attribute__((weak)) volatile int native_gpu_addon2_stage = 0;
+__attribute__((weak)) volatile int native_gpu_addon2_status = -1;
+extern bool native_adreno_fences(uint32_t *submitted, uint32_t *retired) __attribute__((weak_import));
 
 extern unsigned long gPhysBase;
 extern unsigned long gPhysSize;
@@ -3097,6 +3141,16 @@ void planck_proc_dump(void) {
                native_legacy_swapstat[8], native_legacy_swapstat[9], native_legacy_swapstat[10], native_legacy_swapstat[11],
                native_legacy_swapstat[15], cn, (unsigned long long)avg_ms,
                (unsigned long long)last_ms, (unsigned long long)max_ms);
+        if (native_gpu_addon_files >= 0 || native_gpu_addon_stage > 0) {
+            uint32_t sub = 0, ret = 0;
+            bool have_f = (&native_adreno_fences != NULL) && native_adreno_fences(&sub, &ret);
+            printf("PlanckGpuAddon: files=%d wr=%d same=%d fail=%d err=%d ext=%d/%d daem=%d/%d fences=%u/%u(%d)\n",
+                   native_gpu_addon_files, native_gpu_addon_written, native_gpu_addon_same,
+                   native_gpu_addon_failed, native_gpu_addon_error,
+                   native_gpu_addon_stage, native_gpu_addon_status,
+                   native_gpu_addon2_stage, native_gpu_addon2_status,
+                   sub, ret, have_f ? 1 : 0);
+        }
     }
     proc_iterate(PROC_ALLPROCLIST | PROC_NOWAITTRANS, planck_proc_inspect, NULL, planck_proc_filter, NULL);
     printf("PlanckProc: === snapshot end ===\n");
