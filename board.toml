@@ -1,9 +1,8 @@
 # Board description of the HUAWEI MateBook E 2019 (planck, SDM850).
 #
-# Phase 2 bring-up: the same unchanged iPad7,1 iPadOS 17.7.11 kernelcache as
-# the fajita port, a native XNU built from source, and a minimal ADT with the
-# planck GIC/timer/CPU values. The kernel is expected to reach bsd_init and
-# stop at the first missing driver, not to boot a userland yet.
+# Full iPadOS 17.7.11 (21H461, iPad7,1) desktop bring-up: native XNU built from
+# source, 8-core SMP, USB-C xHCI APFS root/SystemCryptex/Data, NativeLegacyDisplay
+# + GOP GPU handoff, Adreno 630 + Metal/Turnip, I2C-HID touch, SPMI buttons, and EC battery.
 
 [board]
 name = "planck"
@@ -113,6 +112,9 @@ kernel_args = [
   "staged-apps=1",
   "smp=1",
   "armcpu-self-ipi=1",
+  "planck-gpu=12",
+  "gpu-addon=1",
+  "fb-gpu=1",
   "tu-debug=noubwc,nocb",
   "tu-cb=0",
 ]

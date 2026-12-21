@@ -70,6 +70,7 @@ IOService *native_adreno_published_service();
 extern volatile uint32_t native_adreno_wc_enabled;
 extern volatile uint32_t native_adreno_owned_coherent;
 extern volatile uint32_t native_adreno_io_coherent;
+extern volatile uint32_t native_adreno_cp_aperture[4];
 
 void native_adreno_accelerator_static_init(void) __asm__("__GLOBAL__sub_I_NativeAdrenoAccelerator.cpp");
 IOService *native_adreno_accelerator_allocate(void);
@@ -338,11 +339,15 @@ static uint64_t na_now_us(void *) {
 
 static int na_idle(void *) {
     if (g_irq_attached) {
-        uint64_t deadline = 0;
-        clock_interval_to_deadline(2, 1000000u /* ms -> ns */, &deadline);
+        const uint32_t before = __atomic_load_n(&g_irq_count, __ATOMIC_ACQUIRE);
         assert_wait_timeout(reinterpret_cast<event_t>(const_cast<uint32_t *>(&g_irq_count)),
-                            THREAD_UNINT, 2, 1000000u);
-        thread_block(THREAD_CONTINUE_NULL);
+                            THREAD_ABORTSAFE, 100, 1000u /* us -> ns */);
+        if (__atomic_load_n(&g_irq_count, __ATOMIC_ACQUIRE) != before) {
+            clear_wait(current_thread(), THREAD_AWAKENED);
+            return 0;
+        }
+        const wait_result_t wr = thread_block(THREAD_CONTINUE_NULL);
+        return (wr == THREAD_INTERRUPTED) ? 1 : 0;
     } else {
         delay(50);
     }
@@ -793,7 +798,7 @@ static void a630_hw_init(uintptr_t gmu_va) {
 // ---------------------------------------------------------------------------
 struct ScmRes { int64_t a0; uint64_t a1; uint32_t resumes; };
 
-static ScmRes scm_call(uint64_t fn, uint64_t arginfo, uint64_t p0, uint64_t p1, uint64_t p2) {
+static ScmRes scm_call(uint64_t fn, uint64_t arginfo, uint64_t p0, uint64_t p1, uint64_t p2, uint64_t p3 = 0) {
     const boolean_t was = ml_set_interrupts_enabled(FALSE);
     ScmRes out{ -1000, 0, 0 };
     uint64_t first = fn, a6 = 0;
@@ -803,7 +808,7 @@ static ScmRes scm_call(uint64_t fn, uint64_t arginfo, uint64_t p0, uint64_t p1, 
         register uint64_t x2 asm("x2") = p0;
         register uint64_t x3 asm("x3") = p1;
         register uint64_t x4 asm("x4") = p2;
-        register uint64_t x5 asm("x5") = 0;
+        register uint64_t x5 asm("x5") = p3;
         register uint64_t x6 asm("x6") = a6;
         register uint64_t x7 asm("x7") = 0;
         asm volatile("smc #0"
@@ -819,6 +824,18 @@ static ScmRes scm_call(uint64_t fn, uint64_t arginfo, uint64_t p0, uint64_t p1, 
 }
 
 static constexpr uint64_t scm_pil(uint32_t cmd) { return 0x42000000ull | (0x02ull << 8) | cmd; }
+static constexpr uint64_t scm_mp(uint32_t cmd)  { return 0x42000000ull | (0x0cull << 8) | cmd; }
+
+static void scm_set_gpu_smmu_aperture(uint32_t cb) {
+    // Linux qcom_scm_set_gpu_smmu_aperture: QCOM_SCM_SVC_MP(0x0c), QCOM_SCM_MP_CP_SMMU_APERTURE_ID(0x1b)
+    // Probe-only for now: keep native_adreno_cp_aperture[0]=0 (tableMode=1) until
+    // NativeAdrenoRing::emitA6xxPrologue() emits CP_SMMU_TABLE_UPDATE on generation_ == 6.
+    ScmRes r = scm_call(scm_mp(0x1b), 4u, 0xffff0000ull | (cb & 0xffu),
+                        0xffffffffull, 0xffffffffull, 0xffffffffull);
+    native_adreno_cp_aperture[1] = static_cast<uint32_t>(r.a0);
+    printf("PlanckGpu: [M11] CP SMMU aperture(cb=%u) -> a0=%lld a1=0x%llx resumes=%u (probe-only, tableMode=1)\n",
+           cb, static_cast<long long>(r.a0), static_cast<unsigned long long>(r.a1), r.resumes);
+}
 
 static bool zap_load() {
 #if !PLANCK_HAVE_A630_ZAP_FW
@@ -1618,13 +1635,17 @@ void run_probe(uint32_t mode) {
     PE_parse_boot_argn("gpu-owned-coherent", &owned_coh, sizeof(owned_coh));
     native_adreno_owned_coherent = (coh_on && owned_coh) ? 1u : 0u;
 
+    const uint32_t gpu_input_bits = NativeAdrenoGpuContextInputBits();
+    const uint64_t client_va_size = (gpu_input_bits > 32u && gpu_input_bits <= 48u)
+        ? ((UINT64_C(1) << gpu_input_bits) - GpuClientVaStart) : 0ull;
+
     static NativeAdrenoAbiDeviceInfo kA630DevInfo = {
         0x06030002u,            // chip_id: Adreno 630 rev 2 (Turnip GPU id 630)
         0x00100000u,            // gmem_bytes: 1 MiB
         0x01000000ull,          // gmem_base: 16 MiB (matches UCHE_GMEM_RANGE_MIN)
         0x0001fffffffff000ull,  // uche_trap_base
-        0x20000000ull,          // va_start
-        0x60000000ull,          // va_size
+        GpuClientVaStart,       // va_start (matches per-process client window)
+        0ull,                   // va_size (populated from gpu_input_bits below)
         15u,                    // highest_bank_bit (SDM845/850)
         6u,                     // ubwc_swizzle (lvl2+lvl3)
         0u,                     // macrotile_mode (4-channel on A630)
@@ -1632,16 +1653,21 @@ void run_probe(uint32_t mode) {
         NativeAdrenoDeviceClientIova,
         0u
     };
+    kA630DevInfo.va_size = client_va_size;
     kA630DevInfo.flags = NativeAdrenoDeviceClientIova | (coh_on ? NativeAdrenoDeviceCachedCoherent : 0u);
-    printf("PlanckGpu: [M11] coh_arg=%u hw=%u -> io_coherent=%u owned_coherent=%u dev_flags=0x%x\n",
-           coh_arg, coh_hw ? 1u : 0u, native_adreno_io_coherent, native_adreno_owned_coherent, kA630DevInfo.flags);
+    printf("PlanckGpu: [M11] coh_arg=%u hw=%u -> io_coherent=%u owned_coherent=%u dev_flags=0x%x va=[0x%llx,+0x%llx]\n",
+           coh_arg, coh_hw ? 1u : 0u, native_adreno_io_coherent, native_adreno_owned_coherent, kA630DevInfo.flags,
+           static_cast<unsigned long long>(kA630DevInfo.va_start),
+           static_cast<unsigned long long>(kA630DevInfo.va_size));
+
+    scm_set_gpu_smmu_aperture(0u);
 
     IOReturn sub_rc = g_submit->attach(vm, g_ring);
     IOReturn tim_rc = g_timer->attach(&g_tio, NativeAdrenoTimeCp);
     IOReturn pub_rc = native_adreno_publish(vm, g_submit, g_ring, &g_rclock,
                                             tim_rc == kIOReturnSuccess ? g_timer : nullptr,
                                             &kA630DevInfo,
-                                            NativeAdrenoGpuContextInputBits(), gpu_ctx.output_bits);
+                                            gpu_input_bits, gpu_ctx.output_bits);
     printf("PlanckGpu: [M11] publish sub=0x%x tim=0x%x pub=0x%x\n",
            static_cast<unsigned>(sub_rc), static_cast<unsigned>(tim_rc), static_cast<unsigned>(pub_rc));
     if (sub_rc != kIOReturnSuccess || pub_rc != kIOReturnSuccess) return;

@@ -2271,9 +2271,8 @@ static void boost_domain(unsigned dom, uint64_t phys) {
         return;
     }
     uint32_t cur_idx = rd32(base + 0x920u) & 0xffu;
-    uint32_t cur_lval = rd32(base + 0x704u) & 0x3ffu;
-    uint32_t cur_mhz = (cur_lval * 19200u) / 1000u;
 
+    uint32_t lut_khz[40] = {};
     uint32_t prev_khz = 0;
     uint32_t entries = 0;
     uint32_t best_idx = cur_idx, best_khz = 0;
@@ -2285,6 +2284,7 @@ static void boost_domain(unsigned dom, uint64_t phys) {
         uint32_t core_cnt = (data >> 16) & 7u;
         uint32_t khz = src ? (lval * 19200u) : 300000u;
         if (i > 0 && khz == prev_khz) break;
+        lut_khz[i] = khz;
         entries = i + 1u;
         if (khz > best_khz) {
             best_khz = khz;
@@ -2296,14 +2296,15 @@ static void boost_domain(unsigned dom, uint64_t phys) {
         }
         prev_khz = khz;
     }
+    uint32_t cur_mhz = (cur_idx < entries) ? (lut_khz[cur_idx] / 1000u) : 0u;
     if (entries > 0 && best_idx != cur_idx) {
         wr32(base + 0x920u, best_idx);
         IOSleep(5);
     }
-    uint32_t now_lval = rd32(base + 0x704u) & 0x3ffu;
-    uint32_t now_mhz = (now_lval * 19200u) / 1000u;
-    printf("PlanckOSM[%u]: en=0x%x n=%u before=idx%u(%uMHz) set=idx%u(%uMHz all=idx%u/%uMHz) after=%uMHz\n",
-           dom, en, entries, cur_idx, cur_mhz, best_idx, best_khz / 1000u, all_idx, all_khz / 1000u, now_mhz);
+    uint32_t after_idx = rd32(base + 0x920u) & 0xffu;
+    uint32_t now_mhz = (after_idx < entries) ? (lut_khz[after_idx] / 1000u) : 0u;
+    printf("PlanckOSM[%u]: en=0x%x n=%u before=idx%u(%uMHz) set=idx%u(%uMHz all=idx%u/%uMHz) after=idx%u(%uMHz)\n",
+           dom, en, entries, cur_idx, cur_mhz, best_idx, best_khz / 1000u, all_idx, all_khz / 1000u, after_idx, now_mhz);
 }
 static void boost_all() {
     uint32_t en = 1;
@@ -3642,7 +3643,8 @@ run(pcmd, cwd=pr['directory'])
 
 archive = OUT / 'libNativeLegacyDisplay.late.a'
 archive.unlink(missing_ok=True)
-run(['xcrun', 'ar', 'rcs', archive, late, pmgr_late, hid_late, OUT / 'original-bindings.o', probe_obj, proc_obj, gop_late, keyevents_late])
+ar_cmd = ['xcrun', 'ar'] if shutil.which('xcrun') else [shutil.which('llvm-ar') or shutil.which('ar') or 'ar']
+run([*ar_cmd, 'rcs', archive, late, pmgr_late, hid_late, OUT / 'original-bindings.o', probe_obj, proc_obj, gop_late, keyevents_late])
 
 sources = [
     ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp',

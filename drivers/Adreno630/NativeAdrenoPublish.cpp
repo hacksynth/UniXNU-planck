@@ -296,7 +296,7 @@ class AGXDeviceUserClient : public IOUserClient {
     IOReturn run(uint32_t method,const void *input,size_t input_size,void *output,size_t output_size);
     IOReturn runTimed(uint32_t method,const void *input,size_t input_size,void *output,size_t output_size,uint64_t *lockWait);
 public:
-    void setHandoffOnly() {handoffOnly_=true;}
+    void setHandoffOnly() {handoffOnly_=true;proc_selfname(name_,sizeof name_);}
     bool mount(bool kernel);
     friend IOReturn runCore(AGXDeviceUserClient *,uint32_t,const void *,size_t,void *,size_t,uint64_t *);
     friend void nativeAdrenoMailboxPoller(void *,wait_result_t);
@@ -494,7 +494,8 @@ IOReturn AGXDeviceUserClient::clientClose()
             ++g.closed;native_adreno_metal_diag.closes=native_adreno_metal_diag.closes+1;
             if(NativeAdrenoClientRecord *record=clientRecord(name_)) {
                 record->closes=record->closes+1;record->slot=0xff;
-                if(peak>>20>record->peak_mib)record->peak_mib=uint32_t(peak>>20);
+                const uint64_t used=peak>GpuClientVaStart?(peak-GpuClientVaStart):0;
+                if((used>>20)>record->peak_mib)record->peak_mib=uint32_t(used>>20);
             }
         }
     }
@@ -738,8 +739,11 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
         if(connection->live_)connection->core_->offerSystemPages(nullptr);
         if(connection->live_ && freeing)connection->core_->collectFreedPages(nullptr);
         if(method==NativeAdrenoMethodBoMap && !status && connection->live_ && !connection->kernel_)
-            if(NativeAdrenoClientRecord *record=clientRecord(connection->name_))
-                if(connection->core_->windowPeak()>>20>record->peak_mib)record->peak_mib=uint32_t(connection->core_->windowPeak()>>20);
+            if(NativeAdrenoClientRecord *record=clientRecord(connection->name_)) {
+                const uint64_t peak=connection->core_->windowPeak();
+                const uint64_t used=peak>GpuClientVaStart?(peak-GpuClientVaStart):0;
+                if((used>>20)>record->peak_mib)record->peak_mib=uint32_t(used>>20);
+            }
         spans=native_adreno_bo_memory[1]-spans;
         dispatched=mach_absolute_time();
         unlockTimed(lockWait);
@@ -823,12 +827,17 @@ IOReturn AGXDeviceUserClient::run(uint32_t method,const void *input,size_t input
             const uint32_t hop=method-NativeAdrenoHandoffBase;
             if(hop<8)__atomic_fetch_add(&planck_adreno_handoff_counts[hop],1u,__ATOMIC_RELAXED);
         }
-        if(status!=kIOReturnSuccess && !(method==NativeAdrenoMethodWaitFence && status==kIOReturnTimeout)) {
+        const bool expected_timeout = (status==kIOReturnTimeout) &&
+            (method==NativeAdrenoMethodWaitFence ||
+             (method>=NativeAdrenoHandoffBase && method<=NativeAdrenoHandoffLast));
+        if(status!=kIOReturnSuccess && !expected_timeout) {
             static uint32_t fail_logs;
             if(fail_logs<32) {
                 ++fail_logs;
+                char caller[20]={};
+                if(!name_[0]) proc_selfname(caller,sizeof caller);
                 IOLog("PlanckMetal: CALLFAIL proc=%s m=%u rc=0x%x in=%zu out=%zu\n",
-                      name_,method,(unsigned)status,input_size,output_size);
+                      name_[0]?name_:caller,method,(unsigned)status,input_size,output_size);
             }
         }
     }

@@ -82,16 +82,20 @@ def emit_fw_array(macro, varname, path, expected_exact=None):
 
 
 # 1. Generate PlanckA630Fw.h (embeds a630_gmu.bin, a630_sqe.fw, qcdxkmsuc850.mbn when present; stubs on CI)
+_fw_env = Path(os.environ['PLANCK_FW_DIR']) if os.environ.get('PLANCK_FW_DIR') else None
 fw_gmu = find_file(
     ['firmware/a630_gmu.bin'],
+    ([str(_fw_env / 'a630_gmu.bin')] if _fw_env else []) +
     ['/home/hacksynth/Projects/planck-android/device/huawei/planck/firmware/qcom/a630_gmu.bin'],
 )
 fw_sqe = find_file(
     ['firmware/a630_sqe.fw'],
+    ([str(_fw_env / 'a630_sqe.fw')] if _fw_env else []) +
     ['/home/hacksynth/Projects/planck-android/device/huawei/planck/firmware/qcom/a630_sqe.fw'],
 )
 fw_zap = find_file(
     ['firmware/qcdxkmsuc850.mbn'],
+    ([str(_fw_env / 'qcdxkmsuc850.mbn'), str(_fw_env / 'sdm850/HUAWEI/AL09/qcdxkmsuc850.mbn')] if _fw_env else []) +
     ['/home/hacksynth/Projects/planck-android/device/huawei/planck/firmware/qcom/sdm850/HUAWEI/AL09/qcdxkmsuc850.mbn'],
 )
 fw_header = ['#pragma once', '#include <stdint.h>']
@@ -221,10 +225,12 @@ subprocess.run([
 
 archive = OUT / 'libAdreno740.a'
 archive.unlink(missing_ok=True)
-subprocess.run(['xcrun', 'ar', 'rcs', str(archive), *[str(o) for o in objects], str(late_obj), str(bind_obj)], check=True)
+ar_cmd = ['xcrun', 'ar'] if shutil.which('xcrun') else [find_tool('llvm-ar', compiler)]
+nm_cmd = ['xcrun', 'nm'] if shutil.which('xcrun') else [find_tool('llvm-nm', compiler)]
+subprocess.run([*ar_cmd, 'rcs', str(archive), *[str(o) for o in objects], str(late_obj), str(bind_obj)], check=True)
 
 # 4. Verify internal symbol closure
-nm_out = subprocess.check_output(['xcrun', 'nm', '-gP', str(archive)], text=True).splitlines()
+nm_out = subprocess.check_output([*nm_cmd, '-gP', str(archive)], text=True).splitlines()
 defined = {f.split()[0] for f in nm_out if len(f.split()) > 1 and f.split()[1] in 'TSDBC'}
 undefined = {f.split()[0] for f in nm_out if len(f.split()) > 1 and f.split()[1] == 'U'}
 missing = sorted(s for s in undefined - defined if re.search(r'NativeAdreno|native_adreno|ArmSmmu4K|AdrenoPM4|AdrenoHfi|AdrenoFirmware', s))

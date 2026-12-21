@@ -548,7 +548,7 @@ diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
 index 760c339..98c4570 100644
 --- a/bsd/kern/kern_exit.c
 +++ b/bsd/kern/kern_exit.c
-@@ -1514,6 +1514,93 @@ exit_with_reason(proc_t p, int rv, int *retval, boolean_t thread_can_terminate,
+@@ -1514,6 +1514,94 @@ exit_with_reason(proc_t p, int rv, int *retval, boolean_t thread_can_terminate,
  		    __FUNCTION__, p->p_comm, proc_getpid(p), rv);
  	}
  #endif
@@ -628,7 +628,8 @@ index 760c339..98c4570 100644
 +			    exit_reason ? (unsigned long long)exit_reason->osr_code : 0ULL,
 +			    exit_reason ? (unsigned long long)exit_reason->osr_flags : 0ULL,
 +			    pay_sz, desc);
-+			if (is_bb && rv != 0 && planck_bb_details < 4) {
++			bool is_fatal_sig = (rv == 0x4 || rv == 0x6 || rv == 0xa || rv == 0xb);
++			if ((is_bb || is_ui || is_fatal_sig) && rv != 0 && planck_bb_details < 16) {
 +				planck_bb_details++;
 +				if (pay_txt[0] != '\0') {
 +					printf("PlanckExitPay: [%s]\n", pay_txt);

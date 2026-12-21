@@ -2,10 +2,12 @@
 
 HUAWEI MateBook E 2019 (`planck`, SDM850) UniXNU device repository.
 
-Phase 2 bring-up uses a native XNU built from source and prelinked against the
-unchanged iPad7,1 iPadOS 17.7.11 (21H461) kernelcache, with a minimal planck
-ADT. The first hardware target is XNU's video console and its genuine
-missing-driver stop, not a userland boot.
+Full iPadOS 17.7.11 (21H461, iPad7,1) desktop port using a native XNU built from
+source and prelinked against the unchanged 21H461 kernelcache, with 8-core SMP,
+USB-C xHCI APFS storage, Adreno 630 kernel GPU driver + Metal/Turnip handoff,
+NativeLegacyDisplay (2160x1440 GOP), I2C-HID touch, SPMI buttons, and EC battery.
+Set `PLANCK_FW_DIR` to point `scripts/build-planck-adreno630.py` at local Adreno 630
+firmware (`a630_gmu.bin`, `a630_sqe.fw`, `qcdxkmsuc850.mbn`) if not placed under `firmware/`.
 
 ## Kernel build
 
