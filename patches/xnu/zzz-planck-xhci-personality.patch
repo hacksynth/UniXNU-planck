@@ -513,7 +513,7 @@ diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
 index 760c339..98c4570 100644
 --- a/bsd/kern/kern_exit.c
 +++ b/bsd/kern/kern_exit.c
-@@ -1514,6 +1514,68 @@ exit_with_reason(proc_t p, int rv, int *retval, boolean_t thread_can_terminate,
+@@ -1514,6 +1514,93 @@ exit_with_reason(proc_t p, int rv, int *retval, boolean_t thread_can_terminate,
  		    __FUNCTION__, p->p_comm, proc_getpid(p), rv);
  	}
  #endif
@@ -533,7 +533,9 @@ index 760c339..98c4570 100644
 +				planck_err_exits++;
 +			}
 +			char desc[256];
++			char pay_txt[416];
 +			desc[0] = '\0';
++			pay_txt[0] = '\0';
 +			uint32_t pay_sz = 0;
 +			if (exit_reason != NULL && exit_reason->osr_kcd_buf != NULL &&
 +			    exit_reason->osr_bufsize >= 16u && exit_reason->osr_bufsize <= 65536u) {
@@ -563,6 +565,24 @@ index 760c339..98c4570 100644
 +						desc[di] = '\0';
 +					} else if (ktype == 0x1003u) {
 +						pay_sz = ksize;
++						if (ksize > 0 && pay_txt[0] == '\0') {
++							uint32_t n = ksize < sizeof(pay_txt) - 1 ? ksize : (uint32_t)(sizeof(pay_txt) - 1);
++							uint32_t last_nz = 0;
++							for (uint32_t pi = 0; pi < n; ++pi) {
++								uint8_t ch = buf[off + 16u + pi];
++								if (ch != 0) {
++									last_nz = pi + 1;
++								}
++								if (ch >= 0x20 && ch < 0x7f) {
++									pay_txt[pi] = (char)ch;
++								} else if (ch == '\n' || ch == '\r' || ch == '\t' || ch == 0) {
++									pay_txt[pi] = ' ';
++								} else {
++									pay_txt[pi] = '.';
++								}
++							}
++							pay_txt[last_nz] = '\0';
++						}
 +					}
 +					off += 16u + ksize;
 +				}
@@ -573,9 +593,14 @@ index 760c339..98c4570 100644
 +			    exit_reason ? (unsigned long long)exit_reason->osr_code : 0ULL,
 +			    exit_reason ? (unsigned long long)exit_reason->osr_flags : 0ULL,
 +			    pay_sz, desc);
-+			if (is_bb && rv != 0 && planck_bb_details < 4 && planck_log_exit_detail != NULL) {
++			if (is_bb && rv != 0 && planck_bb_details < 4) {
 +				planck_bb_details++;
-+				planck_log_exit_detail(p, rv);
++				if (pay_txt[0] != '\0') {
++					printf("PlanckExitPay: [%s]\n", pay_txt);
++				}
++				if (planck_log_exit_detail != NULL) {
++					planck_log_exit_detail(p, rv);
++				}
 +			}
 +		}
 +	}
