@@ -2881,6 +2881,21 @@ __attribute__((weak)) volatile int native_gpu_addon_status = -1;
 __attribute__((weak)) volatile int native_gpu_addon2_stage = 0;
 __attribute__((weak)) volatile int native_gpu_addon2_status = -1;
 extern bool native_adreno_fences(uint32_t *submitted, uint32_t *retired) __attribute__((weak_import));
+struct PlanckAdrenoMetalDiagView {
+    uint32_t opens, busy, bad, closes, reports, property_reads, foreign_opens, foreign_type, name_reads, calls, last_selector, last_status, ext_entries, ext_selector, ext_status, ext_in, ext_out, tunnel_calls, probes, sel_bits[8], mb_maps, mb_calls, marks_total, marks[16], chk_macf, chk_res, chk_type, type_pass_lo, type_pass_hi, attach_status, inflight, inflight_since_calls, forced_unmaps;
+    char opener[3][17];
+    char reader[3][17];
+    char name_reader[17];
+    char starter[3][17];
+    char report[64];
+    char report2[64];
+    uint32_t grants;
+};
+struct PlanckAdrenoClientTextView { char name[20]; char text[64]; };
+extern struct PlanckAdrenoMetalDiagView native_adreno_metal_diag __attribute__((weak_import));
+extern struct PlanckAdrenoClientTextView native_adreno_client_text[8] __attribute__((weak_import));
+extern volatile uint32_t native_adreno_mount_fail[12] __attribute__((weak_import));
+extern volatile uint32_t native_adreno_table_switches[8] __attribute__((weak_import));
 
 extern unsigned long gPhysBase;
 extern unsigned long gPhysSize;
@@ -3178,6 +3193,30 @@ void planck_proc_dump(void) {
                    native_gpu_addon_stage, native_gpu_addon_status,
                    native_gpu_addon2_stage, native_gpu_addon2_status,
                    sub, ret, have_f ? 1 : 0);
+            if (&native_adreno_metal_diag != NULL) {
+                const struct PlanckAdrenoMetalDiagView *d = &native_adreno_metal_diag;
+                printf("PlanckMetalDiag: opens=%u busy=%u bad=%u closes=%u grants=%u foreign=%u(0x%x) names=%u calls=%u(sel=%u st=0x%x) marks=%u\n",
+                       d->opens, d->busy, d->bad, d->closes, d->grants, d->foreign_opens, d->foreign_type,
+                       d->name_reads, d->calls, d->last_selector, d->last_status, d->marks_total);
+                printf("PlanckMetalDiag: starter=[%s,%s] opener=[%s,%s] rpt=[%.63s] rpt2=[%.63s]\n",
+                       d->starter[0], d->starter[1], d->opener[0], d->opener[1], d->report, d->report2);
+                if (&native_adreno_mount_fail != NULL && &native_adreno_table_switches != NULL) {
+                    printf("PlanckMetalDiag: mfail=[%u,0x%x,cnt=%u] tblsw=[%u,%u,cr=%u,des=%u,live=%u,rc=0x%x,st=%u]\n",
+                           native_adreno_mount_fail[0], native_adreno_mount_fail[1], native_adreno_mount_fail[3],
+                           native_adreno_table_switches[0], native_adreno_table_switches[1],
+                           native_adreno_table_switches[2], native_adreno_table_switches[3],
+                           native_adreno_table_switches[4], native_adreno_table_switches[6],
+                           native_adreno_table_switches[7]);
+                }
+                if (&native_adreno_client_text != NULL) {
+                    for (unsigned ci = 0; ci < 8; ++ci) {
+                        if (native_adreno_client_text[ci].name[0]) {
+                            printf("PlanckMetalCli[%u]: %s -> %.63s\n", ci,
+                                   native_adreno_client_text[ci].name, native_adreno_client_text[ci].text);
+                        }
+                    }
+                }
+            }
         }
     }
     proc_iterate(PROC_ALLPROCLIST | PROC_NOWAITTRANS, planck_proc_inspect, NULL, planck_proc_filter, NULL);

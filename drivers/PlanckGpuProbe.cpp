@@ -1067,7 +1067,8 @@ static bool register_metal_accelerator() {
     accel->setProperty("NativeSandboxGrantProcess",
         "backboardd,iconservicesagent,Preferences,CollectionsPoster,AegirPoster,KaleidoscopePoster,"
         "PhotosPosterProvider,PosterBoard,WidgetRenderer_Default,mediaserverd,SpringBoard,"
-        "UnityPosterExtension,MobileSlideShow,GradientPosterExtension,EmojiPosterExtension");
+        "UnityPosterExtension,MobileSlideShow,GradientPosterExtension,EmojiPosterExtension,"
+        "MobileSMS,MobileSafari,AppStore,Spotlight,Photos,splashboardd");
     if (!accel->attach(IOService::getPlatform())) {
         accel->release();
         printf("PlanckGpu: [M12] FAIL AGXAccelerator attach\n");

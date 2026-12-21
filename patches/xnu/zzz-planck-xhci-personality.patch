@@ -578,18 +578,20 @@ diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
 index 2f374b7..76fdd9f 100644
 --- a/iokit/KernelConfigTables.cpp
 +++ b/iokit/KernelConfigTables.cpp
-@@ -105,4 +105,11 @@ const char * gIOKernelConfigTables =
-     "     'IOProbeScore'    = 500:32;"
-     "   }"
- #endif
-+    "   ,{"
+@@ -55,6 +55,13 @@ const char * gIOKernelConfigTables =
+     "     'IOClass'         = IOPanicPlatform;"
+     "     'IOProviderClass' = IOPlatformExpertDevice;"
+     "     'IOProbeScore'    = 0:32;"
++    "   },"
++    "   {"
 +    "     'IOClass'         = PlanckXhciBlock;"
 +    "     'IOMatchCategory' = PlanckXhciBlock;"
 +    "     'IOProviderClass' = IOResources;"
 +    "     'IOResourceMatch' = IOBSD;"
 +    "     'IOProbeScore'    = 1000:32;"
-+    "   }"
-     ")";
+     "   },"
+     "   {"
+     "     'IOClass'         = IOExclaveProxy;"
 diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
 index a688021..eeb913b 100644
 --- a/osfmk/arm64/arm_vm_init.c

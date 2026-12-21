@@ -1078,6 +1078,14 @@ extern "C" IOReturn native_adreno_new_user_client(IOService *provider,task_t own
          * where the plugin stopped -- which is exactly what the wallpaper extension does. */
         native_adreno_metal_marks[0]=native_adreno_metal_diag.marks_total;
         for(unsigned i=0;i<16;++i)native_adreno_metal_marks[1+i]=native_adreno_metal_diag.marks[i];
+        if(value==1 || (value>=0x6800 && value<0x7000)) {
+            static uint32_t mark_logs;
+            if(mark_logs<64) {
+                ++mark_logs;
+                char who[20]={}; proc_selfname(who,sizeof who);
+                IOLog("PlanckMetal: mark proc=%s val=0x%x\n",who,value);
+            }
+        }
         if(value==1) {
             memcpy(native_adreno_metal_diag.starter[2],native_adreno_metal_diag.starter[1],17);
             memcpy(native_adreno_metal_diag.starter[1],native_adreno_metal_diag.starter[0],17);
@@ -1174,12 +1182,27 @@ extern "C" IOReturn native_adreno_new_user_client(IOService *provider,task_t own
         IOLockLock(g.lock);
         if(record) {record->refused=record->refused+1;record->last_refusal=uint32_t(refusal);}
         IOLockUnlock(g.lock);
+        static uint32_t ref_logs;
+        if(!kernel && ref_logs<32) {
+            ++ref_logs;
+            IOLog("PlanckMetal: REFUSE proc=%s type=0x%x rc=0x%x macf=%u res=0x%x mfail=%u/0x%x tblsw=0x%x/%u\n",
+                  opener,type,(unsigned)refusal,macf,resolver,native_adreno_mount_fail[0],
+                  native_adreno_mount_fail[1],native_adreno_table_switches[6],native_adreno_table_switches[7]);
+        }
         return refusal;
     }
     IOLockLock(g.lock);
     if(record)record->opens=record->opens+1;
     IOLockUnlock(g.lock);
     native_adreno_metal_diag.opens=native_adreno_metal_diag.opens+1;
+    {
+        static uint32_t open_logs;
+        if(!kernel && open_logs<32) {
+            ++open_logs;
+            IOLog("PlanckMetal: OPEN proc=%s type=0x%x macf=%u res=0x%x opens=%u\n",
+                  opener,type,macf,resolver,native_adreno_metal_diag.opens);
+        }
+    }
     *handler=connection;
     return kIOReturnSuccess;
 }
@@ -1367,6 +1390,9 @@ extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *vm,NativeAdrenoSubmit 
             [](void *cookie,uint64_t ttbr0)->IOReturn {return static_cast<NativeAdrenoGpuContext *>(cookie)->writeTtbr0(ttbr0);},g.context);
     }
     native_adreno_cp_aperture[3]=submit->tableMode();
+    IOLog("PlanckMetal: publish switching=0x%x tableMode=%u cpchk=[0x%x,0x%x,0x%x]\n",
+          (unsigned)switching,submit->tableMode(),native_adreno_cp_check[0],
+          native_adreno_cp_check[2],native_adreno_cp_check[4]);
     g.service=service;g.published=true;
     gpuTraceEvent(GpuTraceConfig,0,1,submit->tableMode(),submit->preemption(),input_bits,output_bits,submit->preemptionMode());
 #ifdef NATIVE_GPU_BUILD_ID
