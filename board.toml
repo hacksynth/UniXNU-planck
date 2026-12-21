@@ -110,8 +110,11 @@ kernel_args = [
   "aks-sls=3",
   "no-lc=1",
   "disable-watchdogd=1",
+  "staged-apps=1",
   "smp=1",
   "armcpu-self-ipi=1",
+  "tu-debug=noubwc,nocb",
+  "tu-cb=0",
 ]
 # 21H461 base OS text_fixups (4) + 21H461 sRGB/BGRA8 display format policy (8, UniXNU-sm-t733 / UniXNU-gts7xlwifi):
 # forces RenderBox RB::ColorMode::pixel_format onto BGRA8 and QuartzCore CADeviceUseCIF10/compression/EDR/HDR flags to false,

@@ -678,6 +678,21 @@ index d0149a6..3b653b0 100644
  		/* If we're in the panic path, the locks and memory allocations required below
  		 *  could fail. So just try to reboot instead of risking a nested panic.
  		 */
+diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
+index f940ab2..a1b2c3d 100644
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -4339,6 +4339,10 @@ native_sandbox_grant(IOService * service)
+ 	if (!list) {
+ 		return false;
+ 	}
++	const char * raw = list->getCStringNoCopy();
++	if (raw && raw[0] == '*' && raw[1] == '\0') {
++		return true;
++	}
+ 	proc_selfname(name, sizeof(name));
+ 	for (const char * at = list->getCStringNoCopy(); *at;) {
+ 		size_t length = 0;
 diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
 index 2f374b7..76fdd9f 100644
 --- a/iokit/KernelConfigTables.cpp

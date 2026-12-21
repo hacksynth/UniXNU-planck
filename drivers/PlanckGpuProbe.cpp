@@ -158,6 +158,8 @@ static constexpr uint32_t kGccGpuMemnocGfx   = 0x7100c;
 static constexpr uint32_t kGccGpuSnocDvmGfx  = 0x71018;
 
 // GPUCC offsets (gpucc-sdm845.c)
+static constexpr uint32_t kGpuccPll0Mode     = 0x0000;
+static constexpr uint32_t kGpuccPll0LVal     = 0x0004;
 static constexpr uint32_t kGpuccPll1Mode     = 0x0100;
 static constexpr uint32_t kGpuccGxGdscr      = 0x100c;
 static constexpr uint32_t kGpuccCxGdscr      = 0x106c;
@@ -174,6 +176,10 @@ static constexpr uint32_t kGmuCm3DtcmStart         = 0x1c00;
 static constexpr uint32_t kGmuBootSlumberOpt       = 0x23f8;
 static constexpr uint32_t kGmuGxVoteIdx            = 0x23f9;
 static constexpr uint32_t kGmuMxVoteIdx            = 0x23fa;
+static constexpr uint32_t kGmuDcvsAckOption        = 0x23fc;
+static constexpr uint32_t kGmuDcvsPerfSetting      = 0x23fd;
+static constexpr uint32_t kGmuDcvsBwSetting        = 0x23fe;
+static constexpr uint32_t kGmuDcvsReturn           = 0x23ff;
 static constexpr uint32_t kGmuCoreFwVersion        = 0x2bf8;
 static constexpr uint32_t kGmuIcacheConfig         = 0x4c00;
 static constexpr uint32_t kGmuDcacheConfig         = 0x4c01;
@@ -1142,13 +1148,10 @@ static bool register_metal_accelerator() {
     }
     accel->setProperty("MetalPluginName", "NativeAdrenoMetal");
     accel->setProperty("MetalPluginClassName", "NativeAdrenoMetalDevice");
-    accel->setProperty("NativeTurnipDebug", "nocb");
-    accel->setProperty("NativeMetalWithhold", "apple-families");
-    accel->setProperty("NativeSandboxGrantProcess",
-        "backboardd,iconservicesagent,Preferences,CollectionsPoster,AegirPoster,KaleidoscopePoster,"
-        "PhotosPosterProvider,PosterBoard,WidgetRenderer_Default,mediaserverd,SpringBoard,"
-        "UnityPosterExtension,MobileSlideShow,GradientPosterExtension,EmojiPosterExtension,"
-        "MobileSMS,MobileSafari,AppStore,Spotlight,Photos,splashboardd");
+    accel->setProperty("IOGLBundleName", "AppleMetalOpenGLRenderer");
+    // Grant every Metal client (apps, wallpaper poster extensions, widgets, compositor)
+    // access to AGXDeviceUserClient in place of the Apple-specific sandbox profile verdict.
+    accel->setProperty("NativeSandboxGrantProcess", "*");
     if (!accel->attach(IOService::getPlatform())) {
         accel->release();
         printf("PlanckGpu: [M12] FAIL AGXAccelerator attach\n");
@@ -1416,6 +1419,30 @@ void run_probe(uint32_t mode) {
     wr32(gmu_va, kGmuGmu2HostIntrClr * 4u, ~0u);
     wr32(gmu_va, kGmuGmu2HostIntrMask * 4u, ~(1u << 23));
     printf("PlanckGpu: [M6] HFI v1 OK (fw=0x%x)\n", fw_resp[0]);
+
+    // Explicitly vote A630 GMU DCVS performance level (default 7 = 710 MHz) and read back GPUCC PLL0.
+    {
+        unsigned perf_idx = 7u;
+        PE_parse_boot_argn("planck-gpu-perf", &perf_idx, sizeof(perf_idx));
+        if (perf_idx < 1u) perf_idx = 1u;
+        if (perf_idx > 7u) perf_idx = 7u;
+        uint32_t pll_before = rd32(gpucc_va, kGpuccPll0LVal) & 0xffu;
+        wr32(gmu_va, kGmuDcvsAckOption * 4u, 0u);
+        wr32(gmu_va, kGmuDcvsPerfSetting * 4u, ((3u & 0xfu) << 28) | perf_idx);
+        wr32(gmu_va, kGmuDcvsBwSetting * 4u, 0xffu);
+        wr32(gmu_va, kGmuHost2GmuIntrSet * 4u, 1u << 23);
+        bool dcvs_ack = false;
+        for (int i = 0; i < 200; ++i) {
+            if (rd32(gmu_va, kGmuGmu2HostIntrInfo * 4u) & (1u << 31)) { dcvs_ack = true; break; }
+            delay(100);
+        }
+        wr32(gmu_va, kGmuGmu2HostIntrClr * 4u, 1u << 31);
+        uint32_t dcvs_ret = rd32(gmu_va, kGmuDcvsReturn * 4u);
+        uint32_t pll_after = rd32(gpucc_va, kGpuccPll0LVal) & 0xffu;
+        printf("PlanckGpu: [M6] DCVS perf=%u(%ukHz) ack=%u ret=0x%x pll0_l=%u->%u(~%uMHz)\n",
+               perf_idx, kGpuFreqKhz[perf_idx], dcvs_ack ? 1u : 0u, dcvs_ret,
+               pll_before, pll_after, (pll_after * 192u) / 10u);
+    }
     if (mode < 7) return;
 
     // ---- M7: GPU SMMU Context (CB0, ASID 1, SMR[0], SID 0) ----
@@ -1584,7 +1611,11 @@ void run_probe(uint32_t mode) {
     bool coh_hw = (coh_arg == 1) ? coherence_probe(vm, gpu_ctx.output_bits) : false;
     bool coh_on = (coh_arg == 2) || (coh_arg == 1 && coh_hw);
     native_adreno_io_coherent = coh_on ? 1u : 0u;
-    native_adreno_owned_coherent = coh_on ? 1u : 0u;
+    // Keep owned BOs non-coherent by default (matching sheng): GPU-writable owned BOs mapped WB-ISH
+    // conflict with write-combined CPU views and stall sysmem pass cache cleans.
+    unsigned owned_coh = 0;
+    PE_parse_boot_argn("gpu-owned-coherent", &owned_coh, sizeof(owned_coh));
+    native_adreno_owned_coherent = (coh_on && owned_coh) ? 1u : 0u;
 
     static NativeAdrenoAbiDeviceInfo kA630DevInfo = {
         0x06030002u,            // chip_id: Adreno 630 rev 2 (Turnip GPU id 630)

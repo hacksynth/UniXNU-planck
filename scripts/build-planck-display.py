@@ -2551,6 +2551,7 @@ extern "C" IOService *native_keyevents_allocate(void);
 static IOService *pendingLegacyDisplay;
 static IOService *activeLegacyDisplay;
 static IOService *activeGOPNub;
+static IOService *gpuHandoffPresenter;
 static IORegistryEntry *unitScaleChosen;
 static bool unitScaleAdded, unitRotationAdded;
 
@@ -2694,7 +2695,9 @@ void native_legacy_transfer_observed(IOReturn status, const void *request, uint6
         printf("PlanckDisplay: xfer #%u status=0x%x bytes=%llu\n", n, (unsigned)status, bytes);
     }
 }
-bool native_legacy_gpu_offer(void *, IOMemoryDescriptor *, uint64_t, uint32_t, uint32_t, uint32_t) { return false; }
+bool native_legacy_gpu_offer(void *display, IOMemoryDescriptor *memory, uint64_t stride, uint32_t width, uint32_t height, uint32_t format) {
+    return gpuHandoffPresenter && native_gop_gpu_offer(gpuHandoffPresenter, display, memory, stride, width, height, format);
+}
 void native_legacy_gpu_fallback_observed(int status) {
     native_legacy_gpu_last_status = (uint32_t)status;
     native_legacy_gpu_fallbacks = native_legacy_gpu_fallbacks + 1;
@@ -3036,6 +3039,23 @@ void native_legacy_display_late_probe(void) {
                     activeLegacyDisplay = display;
                     activeGOPNub = nub;
                     native_legacy_stage = 10;
+                    {
+                        unsigned gpu = 0;
+                        PE_parse_boot_argn("fb-gpu", &gpu, sizeof(gpu));
+                        if (gpu == 1) {
+                            IOService *handoff = native_gop_presenter_create();
+                            IOService *home = IOService::getResourceService();
+                            bool handoffAttached = false;
+                            if (handoff && home) native_gop_presenter_set_source(handoff, nub);
+                            if (handoff && home && handoff->init() && (handoffAttached = handoff->attach(home)) && handoff->start(home)) {
+                                gpuHandoffPresenter = handoff;
+                            } else {
+                                if (handoffAttached) handoff->detach(home);
+                                OSSafeReleaseNULL(handoff);
+                            }
+                            printf("PlanckDisplay: NativeGOPPresenter (fb-gpu=1) attached=%u\n", gpuHandoffPresenter ? 1u : 0u);
+                        }
+                    }
                     finishUnitScalePolicy(true);
                     OSSafeReleaseNULL(displayTreeParent);
                     printf("PlanckDisplay: GOP %lux%lu published via NativeLegacyDisplay!\n",
@@ -3111,6 +3131,11 @@ __attribute__((weak)) volatile uint32_t native_legacy_copy_n = 0;
 __attribute__((weak)) volatile uint64_t native_legacy_copy_ticks_total = 0;
 __attribute__((weak)) volatile uint64_t native_legacy_copy_ticks_last = 0;
 __attribute__((weak)) volatile uint64_t native_legacy_copy_ticks_max = 0;
+__attribute__((weak)) volatile uint64_t native_gop_gpu_offers = 0;
+__attribute__((weak)) volatile uint64_t native_gop_gpu_completions = 0;
+__attribute__((weak)) volatile uint64_t native_gop_gpu_failures = 0;
+__attribute__((weak)) volatile uint32_t native_legacy_gpu_fallbacks = 0;
+__attribute__((weak)) volatile uint32_t native_legacy_gpu_last_status = 0;
 __attribute__((weak)) volatile int native_gpu_addon_files = -1;
 __attribute__((weak)) volatile int native_gpu_addon_written = 0;
 __attribute__((weak)) volatile int native_gpu_addon_same = 0;
@@ -3132,8 +3157,10 @@ struct PlanckAdrenoMetalDiagView {
     uint32_t grants;
 };
 struct PlanckAdrenoClientTextView { char name[20]; char text[64]; };
+struct PlanckAdrenoClientRecView { char name[20]; uint32_t opens, refused, closes, slot, peak_mib, last_refusal; };
 extern struct PlanckAdrenoMetalDiagView native_adreno_metal_diag __attribute__((weak_import));
 extern struct PlanckAdrenoClientTextView native_adreno_client_text[8] __attribute__((weak_import));
+extern struct PlanckAdrenoClientRecView native_adreno_client_log[16] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_mount_fail[12] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_table_switches[8] __attribute__((weak_import));
 extern volatile uint32_t planck_adreno_method_counts[24] __attribute__((weak_import));
@@ -3507,13 +3534,15 @@ void planck_proc_dump(void) {
         uint64_t avg_ms = cn ? ((native_legacy_copy_ticks_total / cn) / 19200ULL) : 0ULL;
         uint64_t last_ms = native_legacy_copy_ticks_last / 19200ULL;
         uint64_t max_ms = native_legacy_copy_ticks_max / 19200ULL;
-        printf("PlanckDispStat: to=%llu st=[%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u] maxq=%u copy(n=%u avg=%llums last=%llums max=%llums)\n",
+        printf("PlanckDispStat: to=%llu st=[%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u] maxq=%u copy(n=%u avg=%llums last=%llums max=%llums) gpufb(off=%llu comp=%llu fail=%llu fb=%u/0x%x)\n",
                (unsigned long long)native_legacy_swap_timeouts,
                native_legacy_swapstat[0], native_legacy_swapstat[1], native_legacy_swapstat[2], native_legacy_swapstat[3],
                native_legacy_swapstat[4], native_legacy_swapstat[5], native_legacy_swapstat[6], native_legacy_swapstat[7],
                native_legacy_swapstat[8], native_legacy_swapstat[9], native_legacy_swapstat[10], native_legacy_swapstat[11],
                native_legacy_swapstat[15], cn, (unsigned long long)avg_ms,
-               (unsigned long long)last_ms, (unsigned long long)max_ms);
+               (unsigned long long)last_ms, (unsigned long long)max_ms,
+               (unsigned long long)native_gop_gpu_offers, (unsigned long long)native_gop_gpu_completions,
+               (unsigned long long)native_gop_gpu_failures, native_legacy_gpu_fallbacks, native_legacy_gpu_last_status);
         if (native_gpu_addon_files >= 0 || native_gpu_addon_stage > 0) {
             uint32_t sub = 0, ret = 0;
             bool have_f = (&native_adreno_fences != NULL) && native_adreno_fences(&sub, &ret);
@@ -3545,6 +3574,21 @@ void planck_proc_dump(void) {
                                    native_adreno_client_text[ci].name, native_adreno_client_text[ci].text);
                         }
                     }
+                }
+                if (&native_adreno_client_log != NULL) {
+                    printf("PlanckMetalClients:");
+                    for (unsigned ci = 0; ci < 16; ++ci) {
+                        if (native_adreno_client_log[ci].name[0]) {
+                            printf(" %s(%u/%u/%u,%uM,0x%x)",
+                                   native_adreno_client_log[ci].name,
+                                   native_adreno_client_log[ci].opens,
+                                   native_adreno_client_log[ci].refused,
+                                   native_adreno_client_log[ci].closes,
+                                   native_adreno_client_log[ci].peak_mib,
+                                   native_adreno_client_log[ci].last_refusal);
+                        }
+                    }
+                    printf("\n");
                 }
                 planck_print_gpu_methods("PlanckMetalOps");
                 if (&native_adreno_fence_wait != NULL && &native_adreno_stall != NULL &&
