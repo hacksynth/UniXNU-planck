@@ -113,10 +113,17 @@ jobs:
         working-directory: src
         run: |
           python3 - <<'PY'
-          import json, subprocess, sys
+          import json, os, shutil, subprocess, sys
           from pathlib import Path
 
           root = Path.cwd()
+          device_patch = Path(os.environ['GITHUB_WORKSPACE']) / 'device/patches/mesa/turnip-a630-storage-8bit-16bit.patch'
+          shutil.copy2(device_patch, root / 'patches/mesa/turnip-a630-storage-8bit-16bit.patch')
+          pins_path = root / 'scripts/data/adreno-compiler-inputs.json'
+          pins = json.loads(pins_path.read_text())
+          if 'patches/mesa/turnip-a630-storage-8bit-16bit.patch' not in pins['patches']:
+              pins['patches'].append('patches/mesa/turnip-a630-storage-8bit-16bit.patch')
+              pins_path.write_text(json.dumps(pins, indent=2) + '\n')
           def run(*cmd):
               print('+', ' '.join(str(c) for c in cmd), flush=True)
               subprocess.run([str(c) for c in cmd], check=True)
@@ -138,7 +145,6 @@ jobs:
           translator = json.loads((root / 'scripts/data/gpu-metal-vulkan-inputs.json').read_text())['translator']
           checkout(root / '.cache/gpu-reference/metal2vulkan', translator)
 
-          pins = json.loads((root / 'scripts/data/adreno-compiler-inputs.json').read_text())
           mesa = root / '.cache/mesa-work'
           checkout(mesa, pins['mesa'])
           for patch in pins['patches']:
@@ -160,31 +166,6 @@ jobs:
       - name: Build Mesa Turnip (aarch64-apple-ios17.0)
         working-directory: src
         run: |
-          # Adreno 630 (a6xx_gen1): metal2vulkan uses PhysicalStorageBuffer (buffer_device_address
-          # -> native A6xx LDG/STG 8/16-bit instructions in ir3_a6xx.c) with zero SSBO descriptors,
-          # but SPIR-V validation requires storageBuffer8BitAccess / storageBuffer16BitAccess.
-          # Advertise both in tu_device.cc without setting info->props.storage_8bit (which assumes
-          # has_isam_v for descriptor SSBO packing in tu_descriptor_set.cc).
-          python3 - <<'PY'
-          from pathlib import Path
-          p = Path('.cache/mesa-work/src/freedreno/vulkan/tu_device.cc')
-          s = p.read_text()
-          repls = [
-              ('.KHR_8bit_storage = device->info->props.storage_8bit,',
-               '.KHR_8bit_storage = true,'),
-              ('.KHR_16bit_storage = device->info->props.storage_16bit,',
-               '.KHR_16bit_storage = true,'),
-              ('features->storageBuffer16BitAccess            = pdevice->info->props.storage_16bit;',
-               'features->storageBuffer16BitAccess            = true;'),
-              ('features->storageBuffer8BitAccess             = pdevice->info->props.storage_8bit;',
-               'features->storageBuffer8BitAccess             = true;'),
-          ]
-          for old, new in repls:
-              assert old in s, f'missing expected line in tu_device.cc: {old}'
-              s = s.replace(old, new, 1)
-          p.write_text(s)
-          print('Patched tu_device.cc for A630 8/16-bit PhysicalStorageBuffer access')
-          PY
           if [ "${NEED_FIXUP_CHAINS:-0}" = "1" ]; then
             python3 - <<'PY'
           from pathlib import Path
