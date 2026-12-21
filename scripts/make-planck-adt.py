@@ -215,7 +215,9 @@ def main():
                              ('artwork-device-idiom', b'pad\0'),
                              ('artwork-device-subtype', struct.pack('<I', 2732)),
                              ('artwork-scale-factor', struct.pack('<I', 2)),
-                             ('artwork-display-gamut', b'P3\0'),
+                             # sRGB: the panel is scanned out as 8-bit BGRX; with P3, QuartzCore selects
+                             # 10-bit extended-range 'b3a8' (BGRA10_XR) which metal2vulkan does not implement.
+                             ('artwork-display-gamut', b'sRGB\0'),
                              ('compatible-device-fallback', b'iPad6,7\0'),
                              ('product-id', bytes.fromhex('e9fefef6e6f9d12a5ba1a2551866cbbd749f0ec3')),
                              ('thin-bezel', struct.pack('<I', 1))] if args.ipad_identity else [] )]),

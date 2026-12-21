@@ -31,7 +31,7 @@ index 353993c..a3acd59 100644
  
  #if DEVELOPMENT || DEBUG
  	/*
-@@ -8173,6 +8195,465 @@ static const char * init_programs[] = {
+@@ -8173,6 +8195,500 @@ static const char * init_programs[] = {
   * 3		2		NA		/usr/appleinternal/sbin/launchd.development
   * 4		3		1		/sbin/launchd
   */
@@ -345,6 +345,15 @@ index 353993c..a3acd59 100644
 +    "<key>SBDisableIdleSleep</key><true/>"
 +    "</dict></plist>\n";
 +
++static const char planck_ca_8bit_plist[] =
++    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
++    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
++    "<plist version=\"1.0\"><dict>"
++    "<key>CAEnableDeepFramebuffer</key><false/>"
++    "<key>CAEnableFramebufferCompression</key><false/>"
++    "<key>CAEnableIOSurfaceCompression</key><false/>"
++    "</dict></plist>\n";
++
 +static int
 +planck_write_plist(const char *path, const char *data, int len, uid_t uid, gid_t gid, vfs_context_t ctx)
 +{
@@ -489,7 +498,33 @@ index 353993c..a3acd59 100644
 +		int sb_err = planck_write_plist(
 +		    "/private/var/mobile/Library/Preferences/com.apple.springboard.plist",
 +		    planck_springboard_plist, (int)(sizeof(planck_springboard_plist) - 1), 501, 501, ctx);
-+		printf("PlanckUiPrefs: frontboard=%d springboard=%d (no-auto-dim, watchdog x20)\n", fb_err, sb_err);
++		static const char *const root_pref_dirs[] = {
++			"/private/var/root",
++			"/private/var/root/Library",
++			"/private/var/root/Library/Preferences"
++		};
++		for (unsigned ri = 0; ri < sizeof(root_pref_dirs) / sizeof(root_pref_dirs[0]); ++ri) {
++			struct mkdir_args rmd = {.path = scratch + 0xa00, .mode = 0755};
++			int32_t rres = 0;
++			if (copyout(root_pref_dirs[ri], rmd.path, strlen(root_pref_dirs[ri]) + 1) == 0) {
++				(void)mkdir(p, &rmd, &rres);
++			}
++		}
++		int ca_len = (int)(sizeof(planck_ca_8bit_plist) - 1);
++		int mbb_err = planck_write_plist(
++		    "/private/var/mobile/Library/Preferences/backboardd.plist",
++		    planck_ca_8bit_plist, ca_len, 501, 501, ctx);
++		int mgp_err = planck_write_plist(
++		    "/private/var/mobile/Library/Preferences/.GlobalPreferences.plist",
++		    planck_ca_8bit_plist, ca_len, 501, 501, ctx);
++		int rbb_err = planck_write_plist(
++		    "/private/var/root/Library/Preferences/backboardd.plist",
++		    planck_ca_8bit_plist, ca_len, 0, 0, ctx);
++		int rgp_err = planck_write_plist(
++		    "/private/var/root/Library/Preferences/.GlobalPreferences.plist",
++		    planck_ca_8bit_plist, ca_len, 0, 0, ctx);
++		printf("PlanckUiPrefs: frontboard=%d springboard=%d ca8(mbb=%d mgp=%d rbb=%d rgp=%d)\n",
++		    fb_err, sb_err, mbb_err, mgp_err, rbb_err, rgp_err);
 +	}
 +	return error;
 +}
@@ -497,7 +532,7 @@ index 353993c..a3acd59 100644
  void
  load_init_program(proc_t p)
  {
-@@ -8202,6 +8683,11 @@ load_init_program(proc_t p)
+@@ -8202,6 +8718,11 @@ load_init_program(proc_t p)
  	int policy_error=sheng_boot_watchdog_policy(p, (uint64_t)scratch_addr);
  	if (policy_error) panic("sheng watchdog launch policy failed: %d", policy_error);
  	boot_progress_stage("temporary watchdog launch policy ready");
