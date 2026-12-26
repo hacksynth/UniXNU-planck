@@ -1,9 +1,14 @@
 name: macOS kernel (macos-15-intel)
 
 # Same build as macos-kernel.yml, retargeted to the macos-15-intel (x86_64) pool.
-# The arm64 macos-26/macos-15 pools are capacity-starved (cancelled after 15 min,
-# "The job was not acquired by Runner"). Xcode on x86_64 cross-compiles the arm64
-# iOS SDK target unchanged; only the runner is slower.
+# The arm64 macos-26/macos-15 pools are capacity-starved; the Intel pool is the
+# only one that reliably boots. Homebrew moved macOS Intel to Tier 3 (2026-09)
+# and builds no bottles for it, so `brew install llvm` would compile LLVM from
+# source for hours. This variant uses the Homebrew llvm@18 already on the image
+# (only llvm-objcopy/llvm-ar/llvm-nm for the archive builders, exposed through
+# a shim dir so clang/llvm-ar still resolve to Xcode's toolchain), builds the
+# tiny unifdef from the Debian orig tarball, and skips lld/mtools/dtc (they
+# belong to the payload step, which is built locally).
 
 on:
   workflow_dispatch:
@@ -29,14 +34,13 @@ jobs:
       - name: Select Xcode
         run: |
           picked=""
-          ls -1 /Applications >&2 || true
-          for app in /Applications/Xcode_26.5.app /Applications/Xcode_26.4.app /Applications/Xcode_26.3.app /Applications/Xcode_26.2.app /Applications/Xcode_26.1.1.app /Applications/Xcode_26.1.app /Applications/Xcode_26.0.1.app /Applications/Xcode_26.app /Applications/Xcode.app; do
+          for app in /Applications/Xcode_26.3.app /Applications/Xcode_26.2.app /Applications/Xcode_26.1.1.app /Applications/Xcode_26.0.1.app /Applications/Xcode_26.1.app /Applications/Xcode_26.0.app /Applications/Xcode_26.app /Applications/Xcode.app; do
             if [ -d "$app" ]; then
               picked="$app"
               break
             fi
           done
-          test -n "$picked" || { ls -1 /Applications; exit 1; }
+          test -n "$picked" || { ls -1 /Applications >&2; exit 1; }
           echo "DEVELOPER_DIR=$picked/Contents/Developer" >> "$GITHUB_ENV"
           echo "selected $picked"
 
@@ -73,18 +77,35 @@ jobs:
 
       - name: Install host tools
         run: |
-          set -x
-          for tool in cmake ninja mformat mcopy dtc; do
-            command -v "$tool" >/dev/null || echo "MISSING before brew: $tool"
-          done
-          brew install --quiet llvm lld mtools dtc || { brew install llvm; brew install lld; brew install mtools; brew install dtc; }
-          if ! command -v unifdef >/dev/null; then
-            brew install --quiet unifdef || true
-            echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
+          set -e
+          llvm_prefix="$(brew --prefix llvm@18 2>/dev/null || true)"
+          if [ ! -x "$llvm_prefix/bin/llvm-objcopy" ]; then
+            echo "llvm@18 missing on the image; trying a bottle-only install"
+            brew install --force-bottle llvm@18
+            llvm_prefix="$(brew --prefix llvm@18)"
           fi
-          for tool in cmake ninja mformat mcopy dtc unifdef ld.lld; do
-            printf '%-10s %s\n' "$tool" "$(command -v "$tool" || echo MISSING)"
+          echo "LLVM_PREFIX=$llvm_prefix" >> "$GITHUB_ENV"
+          # Expose only the LLVM binutils; clang/llvm-ar must keep resolving to Xcode's.
+          shim="$RUNNER_TEMP/llvm-shims"
+          mkdir -p "$shim"
+          for t in llvm-objcopy llvm-objdump llvm-ar llvm-nm llvm-readobj llvm-lipo llvm-strip; do
+            if [ -x "$llvm_prefix/bin/$t" ]; then ln -sf "$llvm_prefix/bin/$t" "$shim/$t"; fi
           done
+          echo "$shim" >> "$GITHUB_PATH"
+          if ! command -v unifdef >/dev/null; then
+            mkdir -p "$RUNNER_TEMP/unifdef"
+            curl -fsSL --retry 3 --max-time 120 https://deb.debian.org/debian/pool/main/u/unifdef/unifdef_2.12.orig.tar.gz -o "$RUNNER_TEMP/unifdef/src.tgz"
+            tar -xzf "$RUNNER_TEMP/unifdef/src.tgz" -C "$RUNNER_TEMP/unifdef"
+            make -C "$(ls -d "$RUNNER_TEMP"/unifdef/unifdef-*/ | head -1)" -j4
+            bin="$(ls "$RUNNER_TEMP"/unifdef/unifdef-*/unifdef | head -1)"
+            echo "$(dirname "$bin")" >> "$GITHUB_PATH"
+          fi
+          export PATH="$shim:$PATH"
+          for tool in cmake ninja unifdef llvm-objcopy llvm-ar llvm-nm xcrun; do
+            printf '%-14s %s\n' "$tool" "$(command -v "$tool" || echo MISSING)"
+          done
+          echo "clang -> $(xcrun -find clang)"
+          "$llvm_prefix/bin/clang" --version | head -1 || true
 
       - name: Report the runner toolchain
         run: |
@@ -128,7 +149,7 @@ jobs:
           test -f "$kernel"
           shasum -a 256 "$kernel" | tee "$RUNNER_TEMP/kernel.sha256"
           stat -f '%z bytes' "$kernel" | tee "$RUNNER_TEMP/kernel.size"
-          xcrun llvm-objdump --macho --private-headers "$kernel" > "$RUNNER_TEMP/kernel-headers.txt"
+          "$LLVM_PREFIX/bin/llvm-objdump" --macho --private-headers "$kernel" > "$RUNNER_TEMP/kernel-headers.txt" || true
           sha=$(cut -d' ' -f1 "$RUNNER_TEMP/kernel.sha256")
           echo "sha256=$sha" >> "$GITHUB_OUTPUT"
 
