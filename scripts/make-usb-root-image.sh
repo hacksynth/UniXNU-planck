@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
 # Build a 2-partition GPT USB-C boot image:
-#   Part 1 (1..511 MiB):   FAT32 ESP with UniXNU, DarwinBoot, kernel.macho, ADT, TrustCache (NO initrd!)
+#   Part 1 (1..511 MiB):   FAT32 ESP with UniXNU, DarwinBoot, kernel, ADT, trust cache and packed Data seed
 #   Part 2 (starts at 512 MiB): Apple_APFS partition holding the supplied APFS root image
-# Usage: make-usb-root-image.sh KERNEL OUT_IMG APFS_ROOT_IMG ROOT_UUID TRUSTCACHE EFI_ROOT [GPU_ADDON]
+# Usage: make-usb-root-image.sh KERNEL OUT_IMG APFS_ROOT_IMG ROOT_UUID TRUSTCACHE EFI_ROOT DATA_DBR [GPU_ADDON]
 set -euo pipefail
 
 usage() {
-    echo "Usage: $0 KERNEL OUT_IMG APFS_ROOT_IMG ROOT_VOLUME_UUID TRUSTCACHE EFI_ROOT [GPU_ADDON]" >&2
+    echo "Usage: $0 KERNEL OUT_IMG APFS_ROOT_IMG ROOT_VOLUME_UUID TRUSTCACHE EFI_ROOT DATA_DBR [GPU_ADDON]" >&2
     echo "EFI_ROOT must contain EFI/BOOT/BOOTAA64.EFI and EFI/UniXNU/Drivers/DarwinBoot.efi." >&2
 }
 
-if [[ $# -lt 6 || $# -gt 7 ]]; then
+if [[ $# -lt 7 || $# -gt 8 ]]; then
     usage
     exit 2
 fi
@@ -21,9 +21,10 @@ APFS_IMG=$(realpath -e -- "$3")
 ROOT_UUID=${4^^}
 TRUSTCACHE=$(realpath -e -- "$5")
 EFI_ROOT=$(realpath -e -- "$6")
+DATA_RAMDISK=$(realpath -e -- "$7")
 GPU_ADDON=""
-if [[ $# -eq 7 ]]; then
-    GPU_ADDON=$(realpath -e -- "$7")
+if [[ $# -eq 8 ]]; then
+    GPU_ADDON=$(realpath -e -- "$8")
 fi
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 DEVICE=$(cd -- "${SCRIPT_DIR}/.." && pwd)
@@ -31,6 +32,7 @@ DEVICE=$(cd -- "${SCRIPT_DIR}/.." && pwd)
 [[ -f "$KERNEL" ]] || { echo "Kernel is not a regular file: $KERNEL" >&2; exit 2; }
 [[ -f "$APFS_IMG" ]] || { echo "APFS root image is not a regular file: $APFS_IMG" >&2; exit 2; }
 [[ -f "$TRUSTCACHE" ]] || { echo "Trust cache is not a regular file: $TRUSTCACHE" >&2; exit 2; }
+[[ -f "$DATA_RAMDISK" ]] || { echo "Packed Data seed is not a regular file: $DATA_RAMDISK" >&2; exit 2; }
 if [[ -n "$GPU_ADDON" && ! -f "$GPU_ADDON" ]]; then
     echo "GPU addon is not a regular file: $GPU_ADDON" >&2
     exit 2
@@ -56,6 +58,18 @@ fi
 CONFIG_ROOT_UUID=${CONFIG_ROOT_UUID^^}
 if [[ "$ROOT_UUID" != "$CONFIG_ROOT_UUID" ]]; then
     echo "ROOT_VOLUME_UUID does not match planck_defconfig: expected $CONFIG_ROOT_UUID" >&2
+    exit 2
+fi
+CONFIG_DATA_UUID=$(sed -n 's/^CONFIG_XNU_OWNER_DATA_VOLUME_UUID="\([^"]*\)"/\1/p' \
+    "$DEVICE/configs/planck_defconfig")
+if [[ -z "$CONFIG_DATA_UUID" ]]; then
+    echo "Could not read CONFIG_XNU_OWNER_DATA_VOLUME_UUID from planck_defconfig" >&2
+    exit 2
+fi
+CONFIG_DATA_UUID=${CONFIG_DATA_UUID^^}
+IMAGE_DATA_UUID=$(python3 "$SCRIPT_DIR/apfs-volume-uuid.py" --packed "$DATA_RAMDISK")
+if [[ "$IMAGE_DATA_UUID" != "$CONFIG_DATA_UUID" ]]; then
+    echo "Packed Data seed UUID mismatch: expected $CONFIG_DATA_UUID, found $IMAGE_DATA_UUID" >&2
     exit 2
 fi
 IMAGE_ROOT_UUID=$(python3 "$SCRIPT_DIR/apfs-volume-uuid.py" "$APFS_IMG")
@@ -92,6 +106,7 @@ cp "${EFI_ROOT}/EFI/BOOT/BOOTAA64.EFI" "${TREE}/EFI/BOOT/BOOTAA64.EFI"
 cp "${EFI_ROOT}/EFI/UniXNU/Drivers/DarwinBoot.efi" "${TREE}/EFI/UniXNU/Drivers/DarwinBoot.efi"
 cp "${KERNEL}" "${TREE}/EFI/UniXNU/Payloads/kernel.macho"
 cp "${TRUSTCACHE}" "${TREE}/EFI/UniXNU/Payloads/kernel.macho.trustcache"
+cp "${DATA_RAMDISK}" "${TREE}/EFI/UniXNU/Payloads/scratch-data.img"
 if [[ -n "$GPU_ADDON" ]]; then
     cp "$GPU_ADDON" "${TREE}/EFI/UniXNU/Payloads/kernel.macho.gpuaddon"
     GPU_ADDON_FLAG=1
@@ -132,6 +147,7 @@ python3 "${DEVICE}/scripts/make-planck-adt.py" \
   --ipad-identity --psci-method smc \
   --root-match-volume-uuid "${ROOT_UUID}" \
   --no-amfi-platform-only \
+  --packed-data-ramdisk \
   "${GPU_ADT_ARGS[@]}" \
   --trust-cache \
   --output "${TREE}/EFI/UniXNU/Payloads/kernel.macho.adt"
@@ -160,6 +176,7 @@ id = "xnu"
 title = "planck XNU (USB-C APFS root)"
 type = "xnu"
 path = "Payloads/kernel.macho"
+initrd = "Payloads/scratch-data.img"
 args = "${BOOT_ARGS}"
 
 [[entry]]

@@ -8,22 +8,23 @@ This is a USB-first, non-destructive boot plan for the HUAWEI MateBook E 2019
 The device repository currently builds an iPadOS 17.7.11 kernel and its ADT.
 It includes an experimental iPadOS USB-image packager and a workflow that
 builds the generic UniXNU and DarwinBoot EFI executables. The image packager
-still requires a matching kernel, APFS root image, root volume UUID, trust
-cache, and EFI tree. The EFI workflow does not build a complete iPadOS system
-image. It does not yet package the separate `Cryptex1,SystemOS` image or the
-Data seed required by the board's full-system configuration. A Mach-O kernel
-is not a UEFI application and cannot be copied to an EFI System Partition as
-a bootable image. Do not use internal-disk flashing instructions until a
-complete, device-tested iPadOS package and matching recovery procedure exist.
+requires a matching kernel, APFS root image, root volume UUID, trust cache,
+packed Data seed, and EFI tree. It packages the Data seed but does not include
+the separate `Cryptex1,SystemOS` image, so it is not a complete iPadOS system.
+A Mach-O kernel is not a UEFI application and cannot be copied to an EFI
+System Partition as a bootable image. Do not use internal-disk flashing
+instructions until a complete, device-tested iPadOS package and matching
+recovery procedure exist.
 
 The current APFS-root workflows create blank or minimal test volumes, not an
 IPSW-derived 21H461 system volume. The Data-seed workflow also creates a
 Data volume whose UUID is now pinned to
-`CONFIG_XNU_OWNER_DATA_VOLUME_UUID` in `configs/planck_defconfig`. However,
-the USB packager still does not hand off that Data seed through DarwinBoot,
-and neither workflow produces a matched, bootable OS/Data pair. The packager
-now rejects root images whose UUID does not match the planck kernel
-configuration.
+`CONFIG_XNU_OWNER_DATA_VOLUME_UUID` in `configs/planck_defconfig`; the seed
+workflow also emits a DarwinBoot-compatible packed form. The USB packager
+validates and passes this seed as an initrd. These changes still do not supply
+the `Cryptex1,SystemOS` volume or make the blank/minimal APFS root workflows
+into a usable OS/Data pair. The packager rejects root images whose UUID does
+not match the planck kernel configuration.
 
 ## macOS feasibility gate
 
@@ -89,11 +90,17 @@ the `EFI_ROOT` input to the USB image packager.
 
 `scripts/make-usb-root-image.sh` currently packages the iPadOS 17.7.11 test
 configuration only. It combines a matching kernel, APFS root image, root
-volume UUID, trust cache, and an EFI tree that contains `BOOTAA64.EFI` and
-`DarwinBoot.efi`. It creates a regular image file; it does not write to a
-physical disk. It refuses to overwrite an existing output file. It does not
-yet package the separate SystemOS Cryptex or Data seed, so its output is an
+volume UUID, trust cache, packed Data seed, and an EFI tree that contains
+`BOOTAA64.EFI` and `DarwinBoot.efi`. It creates a regular image file; it does
+not write to a physical disk. It refuses to overwrite an existing output
+file. It does not package the separate SystemOS Cryptex, so its output is an
 incomplete boot experiment, not an installable iPadOS system.
+
+The corresponding artifacts are built by `macos-kernel.yml`,
+`uefi-loader.yml`, `trust-cache-21h461.yml`, and
+`data-seed-21h461.yml`. They must all come from the same branch/build before
+combining them; the current APFS-root workflows are only blank/minimal test
+roots.
 
 ```bash
 bash scripts/make-usb-root-image.sh \
@@ -102,16 +109,19 @@ bash scripts/make-usb-root-image.sh \
   /path/to/apfs-root.img \
   AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE \
   /path/to/kernel.macho.trustcache \
-  /path/to/efi-root
+  /path/to/efi-root \
+  /path/to/data-seed.dbr
 ```
 
-Optionally add `/path/to/kernel.macho.gpuaddon` as the seventh argument when
+Optionally add `/path/to/kernel.macho.gpuaddon` as the eighth argument when
 using the matching GPU addon artifact. Without it, the packager omits
 `gpu-addon=1` from the board boot arguments. Use artifacts from the same
 iPadOS build. The current script sets an iPad identity and uses the kernel
 arguments in `board.toml` plus USB bring-up flags; **this image is not a macOS
 installer or macOS boot image**. Its bring-up arguments also relax AMFI/code
 signing checks, so it is for isolated testing only, not a secure daily system.
+Use `data-seed.dbr` from the matching seed workflow, not the compressed raw
+image artifact or a seed from another build.
 
 To write that image to a USB drive from Linux, identify the external whole-disk
 device by model and size first. The command below destroys the selected USB
