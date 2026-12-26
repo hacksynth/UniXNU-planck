@@ -23,7 +23,7 @@ defaults:
 jobs:
   kernel:
     runs-on: macos-15-intel
-    timeout-minutes: 360
+    timeout-minutes: 150
 
     steps:
       - name: Select Xcode
@@ -72,11 +72,18 @@ jobs:
 
       - name: Install host tools
         run: |
-          brew install llvm lld mtools dtc cmake ninja
+          set -x
+          for tool in cmake ninja mformat mcopy dtc; do
+            command -v "$tool" >/dev/null || echo "MISSING before brew: $tool"
+          done
+          brew install --quiet llvm lld mtools dtc || { brew install llvm; brew install lld; brew install mtools; brew install dtc; }
           if ! command -v unifdef >/dev/null; then
-            brew install unifdef
+            brew install --quiet unifdef || true
             echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
           fi
+          for tool in cmake ninja mformat mcopy dtc unifdef ld.lld; do
+            printf '%-10s %s\n' "$tool" "$(command -v "$tool" || echo MISSING)"
+          done
 
       - name: Report the runner toolchain
         run: |
