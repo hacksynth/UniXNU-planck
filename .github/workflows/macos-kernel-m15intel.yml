@@ -28,14 +28,16 @@ jobs:
     steps:
       - name: Select Xcode
         run: |
+          picked=""
           for app in /Applications/Xcode_26.3.app /Applications/Xcode_26.2.app /Applications/Xcode_26.1.1.app /Applications/Xcode_26.0.1.app /Applications/Xcode_26.app /Applications/Xcode.app; do
             if [ -d "$app" ]; then
-              echo "DEVELOPER_DIR=$app/Contents/Developer" >> "$GITHUB_ENV"
-              echo "selected $app"
+              picked="$app"
               break
             fi
           done
-          test -n "${DEVELOPER_DIR:-}" || { ls -1 /Applications; exit 1; }
+          test -n "$picked" || { ls -1 /Applications; exit 1; }
+          echo "DEVELOPER_DIR=$picked/Contents/Developer" >> "$GITHUB_ENV"
+          echo "selected $picked"
 
       - name: Check out UniXNU
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
