@@ -29,7 +29,8 @@ jobs:
       - name: Select Xcode
         run: |
           picked=""
-          for app in /Applications/Xcode_26.3.app /Applications/Xcode_26.2.app /Applications/Xcode_26.1.1.app /Applications/Xcode_26.0.1.app /Applications/Xcode_26.app /Applications/Xcode.app; do
+          ls -1 /Applications >&2 || true
+          for app in /Applications/Xcode_26.5.app /Applications/Xcode_26.4.app /Applications/Xcode_26.3.app /Applications/Xcode_26.2.app /Applications/Xcode_26.1.1.app /Applications/Xcode_26.1.app /Applications/Xcode_26.0.1.app /Applications/Xcode_26.app /Applications/Xcode.app; do
             if [ -d "$app" ]; then
               picked="$app"
               break
