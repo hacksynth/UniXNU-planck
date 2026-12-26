@@ -193,6 +193,10 @@ jobs:
               subprocess.run(["hdiutil", "detach", os_dev], check=True)
 
           raw_cdr.rename(data_img)
+          subprocess.run([
+              "python3", "scripts/apfs-volume-uuid.py", "--set",
+              "39D4B77E-F0FE-4EED-892B-689A8044C777", str(data_img)
+          ], check=True)
           size = data_img.stat().st_size
 
           # Scan APFS superblocks for container & volume UUID + compute raw SHA256
@@ -230,6 +234,8 @@ jobs:
           Path("data-seed.json").write_text(json.dumps(meta, indent=2) + "\n")
           print(json.dumps(meta, indent=2))
           assert vol_uuid, "Failed to find APSB volume UUID!"
+          assert vol_uuid == "39D4B77E-F0FE-4EED-892B-689A8044C777", \
+              f"Data UUID differs from planck_defconfig: {vol_uuid}"
           PY
           gzip -1 -c data-seed.img > data-seed.img.gz
           ls -lh data-seed.img.gz data-seed.json

@@ -80,6 +80,8 @@ jobs:
           sudo chmod 755 /Volumes/root/sbin/launchd
           ls -l /Volumes/root/sbin/launchd
           hdiutil detach /Volumes/root
+          python3 scripts/apfs-volume-uuid.py --set \
+            04769D26-2CA0-4825-B443-E2E5F88300F2 root.img
           shasum -a 256 root.img
           stat -f '%z bytes' root.img
 
