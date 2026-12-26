@@ -119,6 +119,17 @@ jobs:
           sha=$(cut -d' ' -f1 "$RUNNER_TEMP/kernel.sha256")
           echo "sha256=$sha" >> "$GITHUB_OUTPUT"
 
+      # === added locally: upload kernel.macho as a short-lived artifact ===
+      - name: Upload kernel image
+        if: success()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: unixnu-planck-kernel
+          path: src/out/planck/kernel/kernel.macho
+          if-no-files-found: error
+          retention-days: 1
+      # === end added block ===
+
       - name: Collect text logs
         if: always()
         working-directory: src
@@ -146,7 +157,7 @@ jobs:
             echo "## planck kernel"
             echo
             echo "- Kernel SHA-256: \`${KERNEL_SHA256:-not produced}\`"
-            echo "- Only text logs and the kernel hash/header record are uploaded; the Apple-derived kernel image is not."
+            echo "- Logs and hash record uploaded; kernel image uploaded as artifact unixnu-planck-kernel (1 day)."
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Remove proprietary inputs
