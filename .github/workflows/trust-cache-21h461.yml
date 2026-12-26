@@ -1,0 +1,81 @@
+name: Bundle 21H461 trust caches
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  trust-cache:
+    runs-on: macos-26
+    timeout-minutes: 30
+
+    steps:
+      - name: Check out pinned UniXNU
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: UniXNU/UniXNU
+          ref: 7b1237932be1c66c85b39ddb702e1473deb1cc3b
+          path: src
+          persist-credentials: false
+
+      - name: Check out planck
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: device
+          persist-credentials: false
+
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: "3.13"
+
+      - name: Fetch the 21H461 trust-cache components
+        working-directory: src
+        run: |
+          ./unixnu defconfig planck_defconfig -D "$GITHUB_WORKSPACE/device"
+          ./unixnu ipsw fetch StaticTrustCache "Cryptex1,SystemTrustCache" \
+            -D "$GITHUB_WORKSPACE/device"
+
+      - name: Bundle and verify the original trust modules
+        working-directory: src
+        run: |
+          python3 - <<'PY'
+          import json
+          import subprocess
+          from pathlib import Path
+
+          cache = Path("out/planck/ipsw/21H461")
+          components = ("StaticTrustCache", "Cryptex1,SystemTrustCache")
+          sources = {}
+          for record in cache.glob("*.json"):
+              metadata = json.loads(record.read_text())
+              component = metadata.get("component")
+              if component in components:
+                  sources[component] = Path(str(record)[:-5])
+          missing = set(components) - sources.keys()
+          if missing:
+              raise SystemExit(f"missing fetched trust-cache components: {sorted(missing)}")
+
+          output = Path("out/planck/trust-cache/kernel.macho.trustcache")
+          output.parent.mkdir(parents=True, exist_ok=True)
+          subprocess.run([
+              "python3", "scripts/bundle-ipsw-trust.py", str(output),
+              *(str(sources[component]) for component in components)
+          ], check=True)
+          print(f"Trust-cache bundle: {output} ({output.stat().st_size} bytes)")
+          PY
+
+      - name: Upload 21H461 trust-cache bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: planck-trust-cache-21h461
+          path: |
+            src/out/planck/trust-cache/kernel.macho.trustcache
+            src/out/planck/trust-cache/kernel.macho.trustcache.json
+          if-no-files-found: error
+          retention-days: 7

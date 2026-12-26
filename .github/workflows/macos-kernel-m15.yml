@@ -1,0 +1,171 @@
+name: macOS kernel (macos-15)
+
+# Same build as macos-kernel.yml, retargeted to the macos-15 arm64 runner pool.
+# GitHub-hosted macos-26/macos-latest arm64 jobs have been cancelled after 15 min
+# with "The job was not acquired by Runner" since Nov 2026 due to capacity.
+# macos-15 arm64 ships Xcode 26.3 (iOS 26.2 SDK), selected below.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+  HOMEBREW_NO_ENV_HINTS: 1
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  kernel:
+    runs-on: macos-15
+    timeout-minutes: 360
+
+    steps:
+      - name: Select Xcode
+        run: |
+          picked=""
+          for app in /Applications/Xcode_26.3.app /Applications/Xcode_26.2.app /Applications/Xcode_26.1.1.app /Applications/Xcode_26.0.1.app /Applications/Xcode_26.app /Applications/Xcode.app; do
+            if [ -d "$app" ]; then
+              picked="$app"
+              break
+            fi
+          done
+          test -n "$picked" || { ls -1 /Applications; exit 1; }
+          echo "DEVELOPER_DIR=$picked/Contents/Developer" >> "$GITHUB_ENV"
+          echo "selected $picked"
+
+      - name: Check out UniXNU
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: UniXNU/UniXNU
+          ref: 7b1237932be1c66c85b39ddb702e1473deb1cc3b
+          path: src
+          persist-credentials: false
+
+      - name: Check out planck
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: device
+          persist-credentials: false
+
+      - name: Merge upstream XNU patches into device patches
+        run: |
+          cp src/patches/xnu/*.patch device/patches/xnu/
+          # Pass-2 of build-xnu-4k-baseline.sh reverses LATE_PATCH before re-applying.
+          # zzz-planck-xhci-personality.patch layers on top of zzz-boot-progress.patch
+          # in bsd/kern/bsd_init.c, so it must be reversed first.
+          python3 -c '
+          from pathlib import Path
+          p = Path("src/scripts/build-xnu-4k-baseline.sh")
+          s = p.read_text()
+          old = "for LATE_PATCH in \"$ROOT/patches/xnu/zzz-boot-progress.patch\""
+          new = "for LATE_PATCH in \"$ROOT/patches/xnu/zzz-planck-xhci-personality.patch\" \"$ROOT/patches/xnu/zzz-boot-progress.patch\""
+          assert old in s, "LATE_PATCH marker not found"
+          p.write_text(s.replace(old, new, 1))
+          '
+
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: "3.13"
+
+      - name: Install host tools
+        run: |
+          brew install llvm lld mtools dtc cmake ninja
+          if ! command -v unifdef >/dev/null; then
+            brew install unifdef
+            echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
+          fi
+
+      - name: Report the runner toolchain
+        run: |
+          sw_vers
+          uname -m
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          python3 --version
+          df -h "$GITHUB_WORKSPACE"
+
+      - name: Configure planck
+        working-directory: src
+        run: |
+          ./unixnu defconfig planck_defconfig -D "$GITHUB_WORKSPACE/device"
+          ./unixnu fetch -D "$GITHUB_WORKSPACE/device"
+          ./unixnu ipsw fetch KernelCache -D "$GITHUB_WORKSPACE/device"
+          ./unixnu status -D "$GITHUB_WORKSPACE/device"
+
+      - name: Build kernel
+        working-directory: src
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: ./unixnu build kernel -D "$GITHUB_WORKSPACE/device"
+
+      - name: Show build failure
+        if: failure()
+        working-directory: src
+        run: |
+          for log in $(ls -t out/planck/logs/*.log 2>/dev/null | head -3); do
+            echo "::group::$log"
+            tail -n 60 "$log"
+            echo "::endgroup::"
+            tail -n 15 "$log" | while IFS= read -r line; do echo "::error file=$log::$line"; done
+          done
+
+      - name: Record the kernel
+        id: kernel
+        working-directory: src
+        run: |
+          kernel=out/planck/kernel/kernel.macho
+          test -f "$kernel"
+          shasum -a 256 "$kernel" | tee "$RUNNER_TEMP/kernel.sha256"
+          stat -f '%z bytes' "$kernel" | tee "$RUNNER_TEMP/kernel.size"
+          xcrun llvm-objdump --macho --private-headers "$kernel" > "$RUNNER_TEMP/kernel-headers.txt"
+          sha=$(cut -d' ' -f1 "$RUNNER_TEMP/kernel.sha256")
+          echo "sha256=$sha" >> "$GITHUB_OUTPUT"
+
+      - name: Upload kernel image
+        if: success()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: unixnu-planck-kernel
+          path: src/out/planck/kernel/kernel.macho
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Collect text logs
+        if: always()
+        working-directory: src
+        run: |
+          mkdir -p "$RUNNER_TEMP/public-logs"
+          cp out/planck/logs/*.log "$RUNNER_TEMP/public-logs/" 2>/dev/null || true
+          cp "$RUNNER_TEMP/kernel.sha256" "$RUNNER_TEMP/kernel.size" "$RUNNER_TEMP/kernel-headers.txt" \
+            "$RUNNER_TEMP/public-logs/" 2>/dev/null || true
+
+      - name: Upload logs and kernel record
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: unixnu-planck-kernel-record
+          path: ${{ runner.temp }}/public-logs
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Summary
+        if: always()
+        env:
+          KERNEL_SHA256: ${{ steps.kernel.outputs.sha256 }}
+        run: |
+          {
+            echo "## planck kernel (macos-15)"
+            echo
+            echo "- Kernel SHA-256: \`${KERNEL_SHA256:-not produced}\`"
+            echo "- Logs and hash record uploaded; kernel image uploaded as artifact unixnu-planck-kernel (1 day)."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Remove proprietary inputs
+        if: always()
+        run: rm -rf src/out/ipsw src/out/feeds

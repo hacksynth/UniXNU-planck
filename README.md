@@ -9,6 +9,12 @@ NativeLegacyDisplay (2160x1440 GOP), I2C-HID touch, SPMI buttons, and EC battery
 Set `PLANCK_FW_DIR` to point `scripts/build-planck-adreno630.py` at local Adreno 630
 firmware (`a630_gmu.bin`, `a630_sqe.fw`, `qcdxkmsuc850.mbn`) if not placed under `firmware/`.
 
+Boot and installation status: [BOOTING.md](BOOTING.md). An experimental
+iPadOS-only USB image packager and a workflow for building the generic EFI
+loader are available; neither is yet a complete, device-validated boot image.
+There is no validated macOS image or internal-UFS flashing procedure. Use
+external media for initial tests.
+
 ## Kernel build
 
 From a UniXNU checkout:
@@ -25,7 +31,8 @@ uses the toolchain installed by `scripts/linux/setup-toolchain.py`; macOS uses
 Xcode. `scripts/build-planck-shim.py` supplies the null platform-sleep hook
 that the static XNU link requires because planck does not patch `ml_arm_sleep`.
 
-GitHub Actions runs the same build on `macos-26` with Xcode 26.6. The workflow
+GitHub Actions runs the same iPadOS-targeted build on a `macos-26` host with
+Xcode 26.6; the runner OS does not make this a macOS kernel build. The workflow
 publishes only text logs, the kernel SHA-256 and its Mach-O header record; it
 does not upload the Apple-derived kernel image.
 

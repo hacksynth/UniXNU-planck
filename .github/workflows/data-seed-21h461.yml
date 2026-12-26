@@ -24,6 +24,14 @@ jobs:
       - name: Checkout UniXNU-planck
         uses: actions/checkout@v4
 
+      - name: Checkout pinned DarwinBoot packed-ramdisk format
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: UniXNU/DarwinBoot
+          ref: 59fcf5d493a579d1a8a81b758a06686ff23f3910
+          path: DarwinBoot
+          persist-credentials: false
+
       - name: Stream-fetch 21H461 OS DMG from Apple CDN
         run: |
           python3 - <<'PY'
@@ -103,7 +111,11 @@ jobs:
         run: |
           python3 - <<'PY'
           import hashlib, json, os, plistlib, shutil, stat, struct, subprocess, uuid
+          import sys
           from pathlib import Path
+
+          sys.path.insert(0, str(Path("DarwinBoot/Test").resolve()))
+          import packed_ramdisk
 
           gib = int(os.environ.get("DATA_GIB", "4"))
           assert 2 <= gib <= 32, f"unexpected DATA_GIB={gib}"
@@ -193,6 +205,10 @@ jobs:
               subprocess.run(["hdiutil", "detach", os_dev], check=True)
 
           raw_cdr.rename(data_img)
+          subprocess.run([
+              "python3", "scripts/apfs-volume-uuid.py", "--set",
+              "39D4B77E-F0FE-4EED-892B-689A8044C777", str(data_img)
+          ], check=True)
           size = data_img.stat().st_size
 
           # Scan APFS superblocks for container & volume UUID + compute raw SHA256
@@ -227,9 +243,28 @@ jobs:
               "sha256": h.hexdigest(),
               "skip_setup": True,
           }
+          assert vol_uuid, "Failed to find APSB volume UUID!"
+          assert vol_uuid == "39D4B77E-F0FE-4EED-892B-689A8044C777", \
+              f"Data UUID differs from planck_defconfig: {vol_uuid}"
+
+          packed_path = Path("data-seed.dbr")
+          packed_meta = packed_ramdisk.pack(data_img, packed_path)
+          packed_blob = packed_path.read_bytes()
+          logical, extents = packed_ramdisk.regions(packed_blob)
+          packed_uuids = {
+              str(uuid.UUID(bytes=bytes(block[240:256]))).upper()
+              for _, data in extents
+              for at in range(0, len(data), 4096)
+              if (block := data[at:at + 4096])[32:36] == b"APSB"
+          }
+          assert logical == size, f"packed Data size mismatch: {logical} != {size}"
+          assert packed_uuids == {vol_uuid}, f"packed Data UUID mismatch: {packed_uuids}"
+          assert packed_meta["encoded_bytes"] <= 256 * 1024 * 1024, \
+              f"packed Data exceeds DarwinBoot's input limit: {packed_meta['encoded_bytes']}"
+          meta["packed_bytes"] = packed_meta["encoded_bytes"]
+          meta["packed_sha256"] = packed_meta["encoded_sha256"]
           Path("data-seed.json").write_text(json.dumps(meta, indent=2) + "\n")
           print(json.dumps(meta, indent=2))
-          assert vol_uuid, "Failed to find APSB volume UUID!"
           PY
           gzip -1 -c data-seed.img > data-seed.img.gz
           ls -lh data-seed.img.gz data-seed.json
@@ -239,6 +274,7 @@ jobs:
         with:
           name: planck-data-seed-21h461
           path: |
+            data-seed.dbr
             data-seed.img.gz
             data-seed.json
           retention-days: 14

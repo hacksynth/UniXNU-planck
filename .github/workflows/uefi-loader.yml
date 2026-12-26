@@ -1,0 +1,140 @@
+name: Planck removable-media UEFI loader
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, planck-usb-boot-smoke]
+    paths:
+      - ".github/workflows/uefi-loader.yml"
+      - "board.toml"
+      - "configs/**"
+      - "patches/**"
+      - "scripts/**"
+
+permissions:
+  contents: read
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+  HOMEBREW_NO_ENV_HINTS: 1
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  loader:
+    runs-on: macos-26
+    timeout-minutes: 120
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+
+    steps:
+      - name: Check out UniXNU
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: UniXNU/UniXNU
+          ref: 7b1237932be1c66c85b39ddb702e1473deb1cc3b
+          path: src
+          persist-credentials: false
+
+      - name: Check out planck
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: device
+          persist-credentials: false
+
+      - name: Check out the pinned DarwinBoot loader
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: UniXNU/DarwinBoot
+          ref: 59fcf5d493a579d1a8a81b758a06686ff23f3910
+          path: DarwinBoot
+          persist-credentials: false
+
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: "3.13"
+
+      - name: Install EDK II host tools
+        run: |
+          brew install llvm lld cmake ninja
+          xcodebuild -version
+          "$(brew --prefix llvm)/bin/clang" --version
+          command -v xcrun
+
+      - name: Configure and fetch pinned inputs
+        working-directory: src
+        run: |
+          ./unixnu defconfig planck_defconfig -D "$GITHUB_WORKSPACE/device"
+          ./unixnu fetch -D "$GITHUB_WORKSPACE/device"
+
+      - name: Build UniXNU.efi and DarwinBoot.efi
+        working-directory: src
+        run: |
+          set -euo pipefail
+          ./unixnu build package -D "$GITHUB_WORKSPACE/device"
+
+          edk2_dec=$(find out -type f -path '*/MdePkg/MdePkg.dec' -print -quit)
+          test -n "$edk2_dec"
+          edk2=${edk2_dec%/MdePkg/MdePkg.dec}
+          workspace="$GITHUB_WORKSPACE/src/out/planck/package"
+          clang_bin="$GITHUB_WORKSPACE/src/out/planck/toolchain"
+          test -f "$workspace/Build/Conf/target.txt"
+          test -x "$clang_bin/clang"
+          test -x "$clang_bin/lld-link"
+
+          export WORKSPACE="$workspace"
+          export PACKAGES_PATH="$GITHUB_WORKSPACE/DarwinBoot:$edk2"
+          export EDK_TOOLS_PATH="$edk2/BaseTools"
+          export CONF_PATH="$workspace/Build/Conf"
+          export CLANG_BIN="$clang_bin/"
+          export PATH="$clang_bin:$EDK_TOOLS_PATH/BinWrappers/PosixLike:$EDK_TOOLS_PATH/Source/C/bin:$PATH"
+
+          build -p DarwinBootPkg/DarwinBoot.dsc \
+            -a AARCH64 -b DEBUG -t CLANGPDB -n 4
+
+          efi_root="$RUNNER_TEMP/planck-efi-root"
+          mkdir -p "$efi_root/EFI/BOOT" "$efi_root/EFI/UniXNU/Drivers"
+          cp "$workspace/Build/Out/AARCH64-DEBUG/UniXNU.efi" \
+            "$efi_root/EFI/BOOT/BOOTAA64.EFI"
+          cp "$workspace/Build/DarwinBoot/DEBUG_CLANGPDB/AARCH64/DarwinBoot.efi" \
+            "$efi_root/EFI/UniXNU/Drivers/DarwinBoot.efi"
+
+          python3 - "$efi_root" <<'PY'
+          from pathlib import Path
+          import struct
+          import sys
+
+          root = Path(sys.argv[1])
+          paths = [
+              root / "EFI/BOOT/BOOTAA64.EFI",
+              root / "EFI/UniXNU/Drivers/DarwinBoot.efi",
+          ]
+          for path in paths:
+              image = path.read_bytes()
+              if image[:2] != b"MZ":
+                  raise SystemExit(f"{path}: missing PE DOS header")
+              pe = struct.unpack_from("<I", image, 0x3C)[0]
+              if image[pe:pe + 4] != b"PE\0\0":
+                  raise SystemExit(f"{path}: missing PE signature")
+              machine = struct.unpack_from("<H", image, pe + 4)[0]
+              if machine != 0xAA64:
+                  raise SystemExit(f"{path}: expected AArch64 PE, got 0x{machine:04x}")
+              print(f"AA64 EFI: {path} ({len(image)} bytes)")
+          PY
+
+          shasum -a 256 "$efi_root/EFI/BOOT/BOOTAA64.EFI" \
+            "$efi_root/EFI/UniXNU/Drivers/DarwinBoot.efi" \
+            | tee "$RUNNER_TEMP/planck-efi-root.sha256"
+
+      - name: Upload removable-media EFI tree
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: planck-ipados17-uefi-loader
+          path: |
+            ${{ runner.temp }}/planck-efi-root
+            ${{ runner.temp }}/planck-efi-root.sha256
+          if-no-files-found: error
+          retention-days: 7
