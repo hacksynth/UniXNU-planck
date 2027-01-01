@@ -74,8 +74,9 @@ configured `OS`, `SystemOS`, and `Data` volumes.
 
 The internal disk must contain the same APFS volume UUIDs expected by the
 kernel and ADT. The UFS path is independent of the USB boot log and does not
-require a USB-C SSD; when both disks are present, both block devices are
-published.
+require a USB-C SSD. Because internal UFS is brought up before the early
+xHCI scan, a ready UFS device makes the kernel skip the xHCI bring-up
+entirely; `PlanckXhciBlock` only runs as the fallback when UFS is unavailable.
 
 ## Kernel build
 

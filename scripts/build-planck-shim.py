@@ -2169,6 +2169,10 @@ static IOService *wait_media_by_uuid(const char *uuid) {
 }
 
 static void planck_xhci_startup(void) {
+    if (g_ufs.ready) {
+        printf("PlanckXhciBlock: internal UFS ready; skipping early xHCI bringup\n");
+        return;
+    }
     printf("PlanckXhciBlock: early xHCI bringup starting...\n");
     if (!xhci_bringup(&g_xhci)) {
         printf("PlanckXhciBlock: early xHCI bringup found no mass storage\n");
@@ -2195,7 +2199,7 @@ static void planck_ufs_startup(void) {
     }
 }
 
-STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, planck_ufs_startup);
+STARTUP(EARLY_BOOT, STARTUP_RANK_LATE_NTH(0), planck_ufs_startup);
 STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, planck_xhci_startup);
 
 } // namespace

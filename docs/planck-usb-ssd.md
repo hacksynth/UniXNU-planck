@@ -11,6 +11,11 @@ required APFS volumes, the USB-C SSD is not required. The driver adopts the
 running controller and does not implement UFS power, clock, PHY, or reset
 bring-up.
 
+`PlanckUfsBlock` runs before the early xHCI bring-up. When internal UFS is
+ready, the early xHCI scan is skipped, so a USB-C hub with non-storage
+devices attached cannot stall the boot; `PlanckXhciBlock` is only brought up
+as a fallback when UFS is unavailable.
+
 ## Loader identity
 
 | ESP path | Source | Pinned revision | Build entry |
