@@ -1,0 +1,125 @@
+name: macOS EFI loaders
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+  HOMEBREW_NO_ENV_HINTS: 1
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  efi:
+    runs-on: macos-26
+    timeout-minutes: 120
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+      UNIXNU_COMMIT: 7b1237932be1c66c85b39ddb702e1473deb1cc3b
+      DARWINBOOT_COMMIT: 59fcf5d493a579d1a8a81b758a06686ff23f3910
+      EDK2_COMMIT: cfb93724a06ff86ff5ba971413368a7809ee42a5
+
+    steps:
+      - name: Check out planck
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: device
+          persist-credentials: false
+
+      - name: Check out pinned UniXNU
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: UniXNU/UniXNU
+          ref: 7b1237932be1c66c85b39ddb702e1473deb1cc3b
+          path: src
+          persist-credentials: false
+
+      - name: Check out pinned DarwinBoot
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: UniXNU/DarwinBoot
+          ref: 59fcf5d493a579d1a8a81b758a06686ff23f3910
+          path: src/drivers/DarwinBoot
+          persist-credentials: false
+
+      - name: Check out pinned Mu_Basecore
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: microsoft/mu_basecore
+          ref: cfb93724a06ff86ff5ba971413368a7809ee42a5
+          path: edk2
+          persist-credentials: false
+
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: "3.13"
+
+      - name: Check pinned revisions
+        run: |
+          [ "$(git -C src rev-parse HEAD)" = "$UNIXNU_COMMIT" ]
+          [ "$(git -C src/drivers/DarwinBoot rev-parse HEAD)" = "$DARWINBOOT_COMMIT" ]
+          [ "$(git -C edk2 rev-parse HEAD)" = "$EDK2_COMMIT" ]
+
+      - name: Install host tools
+        run: brew install llvm
+
+      - name: Fetch Mu_Basecore build submodules
+        run: |
+          git -C edk2 submodule update --init --depth 1 \
+            MdePkg/Library/BaseFdtLib/libfdt \
+            MdePkg/Library/MipiSysTLib/mipisyst \
+            BaseTools/Source/C/BrotliCompress/brotli
+
+      - name: Build BOOTAA64.EFI and DarwinBoot.efi
+        run: |
+          llvm_bin="$(brew --prefix llvm)/bin/"
+          export CLANG_BIN="$llvm_bin"
+          bash ./device/scripts/build-planck-efi.sh \
+            --unixnu-src src \
+            --edk2 edk2 \
+            --out out/efi \
+            --target DEBUG
+
+      - name: Create public EFI archive
+        run: |
+          bash ./device/scripts/make-planck-efi-archive.sh \
+            --efi-tree out/efi \
+            --out out/unixnu-planck-efi.zip
+          ls -lh out/unixnu-planck-efi.zip out/unixnu-planck-efi.zip.sha256
+
+      - name: Upload public EFI archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: unixnu-planck-efi
+          path: |
+            out/unixnu-planck-efi.zip
+            out/unixnu-planck-efi.zip.sha256
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "## planck UEFI loaders"
+            echo
+            echo "- UniXNU: \`$UNIXNU_COMMIT\`"
+            echo "- DarwinBoot: \`$DARWINBOOT_COMMIT\`"
+            echo "- Mu_Basecore: \`$EDK2_COMMIT\`"
+            echo "- Artifact: \`unixnu-planck-efi\` containing \`unixnu-planck-efi.zip\` (90 days)"
+            echo "- The archive contains the loaders and user-side staging/flashing scripts; it contains no firmware, kernel, trust cache, or Apple system images."
+            echo
+            if [ -f out/unixnu-planck-efi.zip.sha256 ]; then
+              echo '```text'
+              cat out/unixnu-planck-efi.zip.sha256
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

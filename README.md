@@ -9,6 +9,14 @@ NativeLegacyDisplay (2160x1440 GOP), I2C-HID touch, SPMI buttons, and EC battery
 Set `PLANCK_FW_DIR` to point `scripts/build-planck-adreno630.py` at local Adreno 630
 firmware (`a630_gmu.bin`, `a630_sqe.fw`, `qcdxkmsuc850.mbn`) if not placed under `firmware/`.
 
+## USB-C SSD boot
+
+See [`docs/planck-usb-ssd.md`](docs/planck-usb-ssd.md) for the pinned
+`BOOTAA64.EFI` and `DarwinBoot.efi` sources, the public
+`unixnu-planck-efi.zip` build, complete ESP staging, the USB flashing script,
+and the OS/SystemOS/Data partition layout. The public archive and provisioning
+scripts do not include firmware or Apple-provided files.
+
 ## Kernel build
 
 From a UniXNU checkout:
