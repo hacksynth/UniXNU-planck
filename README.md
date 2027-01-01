@@ -2,12 +2,47 @@
 
 HUAWEI MateBook E 2019 (`planck`, SDM850) UniXNU device repository.
 
-Full iPadOS 17.7.11 (21H461, iPad7,1) desktop port using a native XNU built from
-source and prelinked against the unchanged 21H461 kernelcache, with 8-core SMP,
-USB-C xHCI APFS storage, Adreno 630 kernel GPU driver + Metal/Turnip handoff,
-NativeLegacyDisplay (2160x1440 GOP), I2C-HID touch, SPMI buttons, and EC battery.
-Set `PLANCK_FW_DIR` to point `scripts/build-planck-adreno630.py` at local Adreno 630
-firmware (`a630_gmu.bin`, `a630_sqe.fw`, `qcdxkmsuc850.mbn`) if not placed under `firmware/`.
+iPadOS 17.7.11 (21H461, iPad7,1) desktop bring-up using a native XNU built from
+source, with unchanged 21H461 kernelcache components prelinked in. The current
+bring-up boots from a USB-C SSD. Hardware coverage is incremental rather than a
+complete device-support claim; the implemented paths and known gaps are listed
+below.
+
+## Hardware support
+
+"Implemented" below means that a board-specific path exists in this repository
+and is wired into the build. It does not imply that all platform features,
+power-management paths, or GPU workloads are stable.
+
+| Subsystem | Status | Current implementation / boundary |
+| --- | --- | --- |
+| CPU / SMP | Implemented / bring-up | SDM850 with 8 CPUs, GICv3, architected timer, and PSCI SMC secondary-CPU bring-up. |
+| Display | Implemented / bring-up | 2160x1440 UEFI GOP output through `NativeLegacyDisplay` and `NativeGOPPresenter`, including the required BGRA8/sRGB display workarounds. This is a framebuffer path, not a native panel, backlight, or brightness driver. |
+| GPU | Implemented / bring-up | Adreno 630 kernel driver with GMU, CP, SMMU, ring, IOGPU publication, and the Metal/Turnip addon path. It requires externally supplied A630 firmware and does not claim complete Metal conformance or stability. |
+| USB-C storage / APFS | Implemented / bring-up | Custom DWC3 xHCI bulk-only mass-storage path and `PlanckXhciBlock`; boots and mounts the APFS `OS`, `SystemOS`, and `Data` volumes from a USB-C SSD. This is not a general USB stack; internal storage is not implemented. |
+| Touch / buttons | Implemented / bring-up | QUPv3 I2C-HID touchscreen published as a 10-finger virtual HID digitizer, plus SPMI PMIC buttons for power, volume up, and volume down. |
+| Battery | Status reporting / bring-up | The planck EC on QUPv3 I2C7 publishes presence, AC, charging state, percentage, voltage, current, and cycle count through `IOPMPowerSource`. Charge control and fuel-gauge calibration are not implemented. |
+| Power management | Partial | Minimal ApplePMGR/ApplePMGRNub compatibility publication, plus shutdown/restart through PS_HOLD and PSCI. Suspend/resume is disabled; clocks, regulators, thermal management, and complete power management are not implemented. |
+| External keyboard / trackpad / USB HID | Not implemented | `PlanckHidInput` is a virtual HID device for the touchscreen and buttons. There is no physical keyboard, trackpad, or general USB-HID device driver. |
+| Wi-Fi / Bluetooth | Not implemented | No board-level WCN3990 or Bluetooth driver is present. Providing WCN3990 firmware does not currently enable either subsystem. |
+| Audio | Not implemented | No speaker, headphone, microphone, or audio-codec driver is present. Prelinked Apple audio modules and runtime fixups do not make planck audio hardware usable. |
+| Camera / sensors | Not implemented | No camera, accelerometer, ambient-light, or other sensor driver is present. |
+| USB-C video / power delivery | Not implemented | DisplayPort Alt Mode, USB Power Delivery, and USB-C charging are not supported. |
+
+### External firmware and host files
+
+The EFI archive and provisioning scripts contain only open-source loaders and
+packaging/flashing scripts. Firmware and Apple-provided files must be prepared
+separately:
+
+- Adreno 630 firmware: `a630_gmu.bin`, `a630_sqe.fw`, and
+  `qcdxkmsuc850.mbn`. These are not distributed here. Place them under
+  `firmware/`, or set `PLANCK_FW_DIR` to their directory when running
+  `scripts/build-planck-adreno630.py`.
+- Apple inputs: the 21H461 kernelcache/trust cache and the APFS `OS`,
+  `SystemOS`, and `Data` volume contents.
+- WCN3990 firmware is also not distributed. It is not used by any current board
+  driver and will only become relevant when Wi-Fi/Bluetooth support is added.
 
 ## USB-C SSD boot
 
