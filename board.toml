@@ -2,7 +2,8 @@
 #
 # Full iPadOS 17.7.11 (21H461, iPad7,1) desktop bring-up: native XNU built from
 # source, 8-core SMP, USB-C xHCI APFS root/SystemCryptex/Data, NativeLegacyDisplay
-# + GOP GPU handoff, Adreno 630 + Metal/Turnip, I2C-HID touch, SPMI buttons, and EC battery.
+# + GOP GPU handoff, internal UFS or USB-C xHCI APFS, Adreno 630 + Metal/Turnip,
+# I2C-HID touch, SPMI buttons, and EC battery.
 
 [board]
 name = "planck"
@@ -79,7 +80,7 @@ roots = [
 ]
 
 [payload]
-title = "planck iPadOS 17.7.11 (USB-C SSD)"
+title = "planck iPadOS 17.7.11 (UFS / USB-C SSD)"
 dram_size = "0x200000000"
 panic_screen = true
 kernel_args = [

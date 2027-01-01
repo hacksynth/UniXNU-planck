@@ -1,6 +1,7 @@
 # Planck (HUAWEI MateBook E 2019, SDM850) full iPadOS 17.7.11 (21H461) desktop kernel:
 # DT platform expert, ARM CPU/timer, SoftwareAES, GopFramebuffer (NativeLegacyDisplay),
-# AppleKeyStoreState, PlanckXhciBlock USB-C storage, and owner OS + SystemOS + Data mount.
+# AppleKeyStoreState, PlanckUfsBlock internal UFS, PlanckXhciBlock USB-C storage,
+# and owner OS + SystemOS + Data mount.
 CONFIG_XNU_BUILD_ARCHIVES=y
 CONFIG_XNU_SOURCE_CORECRYPTO14=y
 CONFIG_XNU_SOURCE_PTHREAD=y

@@ -698,7 +698,7 @@ diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
 index 2f374b7..76fdd9f 100644
 --- a/iokit/KernelConfigTables.cpp
 +++ b/iokit/KernelConfigTables.cpp
-@@ -55,6 +55,13 @@ const char * gIOKernelConfigTables =
+@@ -55,6 +55,20 @@ const char * gIOKernelConfigTables =
      "     'IOClass'         = IOPanicPlatform;"
      "     'IOProviderClass' = IOPlatformExpertDevice;"
      "     'IOProbeScore'    = 0:32;"
@@ -706,6 +706,13 @@ index 2f374b7..76fdd9f 100644
 +    "   {"
 +    "     'IOClass'         = PlanckXhciBlock;"
 +    "     'IOMatchCategory' = PlanckXhciBlock;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOResourceMatch' = IOBSD;"
++    "     'IOProbeScore'    = 1000:32;"
++    "   },"
++    "   {"
++    "     'IOClass'         = PlanckUfsBlock;"
++    "     'IOMatchCategory' = PlanckUfsBlock;"
 +    "     'IOProviderClass' = IOResources;"
 +    "     'IOResourceMatch' = IOBSD;"
 +    "     'IOProbeScore'    = 1000:32;"

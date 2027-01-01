@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the two open-source UEFI loaders used by the planck USB-C SSD image:
+# Build the two open-source UEFI loaders used by the planck boot image:
 #   EFI/BOOT/BOOTAA64.EFI             <- UniXNU.efi
 #   EFI/UniXNU/Drivers/DarwinBoot.efi
 #

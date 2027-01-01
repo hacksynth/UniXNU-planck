@@ -76,6 +76,9 @@ jobs:
       - name: Test planck Wi-Fi core
         run: python3 device/scripts/test-planck-wifi.py
 
+      - name: Test planck UFS core
+        run: python3 device/scripts/test-planck-ufs.py
+
       - name: Report the runner toolchain
         run: |
           sw_vers

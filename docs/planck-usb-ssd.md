@@ -5,6 +5,12 @@ packaging path for booting the planck iPadOS 17.7.11 port from a USB-C SSD.
 It does not distribute Apple kernels, system volumes, trust caches, or
 firmware.
 
+The same kernel also publishes internal UFS LUN 0 through `PlanckUfsBlock`.
+When UEFI has initialized `ufshc@1d84000` and internal storage contains the
+required APFS volumes, the USB-C SSD is not required. The driver adopts the
+running controller and does not implement UFS power, clock, PHY, or reset
+bring-up.
+
 ## Loader identity
 
 | ESP path | Source | Pinned revision | Build entry |

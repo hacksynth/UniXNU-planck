@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the planck board shim (sleep hook + PlanckXhciBlock IOBlockStorageDevice)."""
+"""Build the planck board shim (sleep hook + UFS/xHCI IOBlockStorageDevices)."""
 from pathlib import Path
 import json
 import subprocess
@@ -33,6 +33,7 @@ source.write_text(r'''
 #include <IOKit/storage/IOBlockStorageDevice.h>
 #include <libkern/c++/OSKext.h>
 #include <libkern/crypto/sha2.h>
+#include "PlanckUfsCore.h"
 
 extern "C" {
 void (*arm64_platform_sleep_hook)(unsigned int);
@@ -67,6 +68,16 @@ static inline void dcache_civac(const void *ptr, size_t len) {
     __asm__ volatile("dsb ish" ::: "memory");
     for (; p < end; p += 64) {
         __asm__ volatile("dc civac, %0" :: "r"(p) : "memory");
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+static inline void dcache_ivac(const void *ptr, size_t len) {
+    uintptr_t p = reinterpret_cast<uintptr_t>(ptr) & ~63ul;
+    uintptr_t end = reinterpret_cast<uintptr_t>(ptr) + len;
+    __asm__ volatile("dsb ish" ::: "memory");
+    for (; p < end; p += 64) {
+        __asm__ volatile("dc ivac, %0" :: "r"(p) : "memory");
     }
     __asm__ volatile("dsb sy" ::: "memory");
 }
@@ -151,6 +162,7 @@ static XhciState g_xhci = {};
 static IOService *g_planck_block = nullptr;
 static IOLock *g_xhci_gate = nullptr;
 static uint64_t g_esp_lba = 0;
+static IOService *g_planck_ufs_block = nullptr;
 
 static inline uint32_t slot_dev_ctx_off(uint32_t slot) {
     return kOffDevCtx0 + (slot - 1) * 4096u;
@@ -192,6 +204,530 @@ static inline void spin_us(uint32_t usec) {
     while (mach_absolute_time() < deadline) {
         __asm__ volatile("yield" ::: "memory");
     }
+}
+
+static uint8_t g_ufs_dma[PLANCK_UFS_DMA_BYTES] __attribute__((aligned(4096)));
+
+struct UfsState {
+    uintptr_t hc;
+    uintptr_t smmu;
+    uint8_t *dma;
+    uint64_t dma_phys;
+    uint32_t block_size;
+    uint64_t total_blocks;
+    IOLock *gate;
+    uint32_t smmu_slot;
+    uint32_t smmu_bank;
+    bool ready;
+    bool poisoned;
+};
+
+static UfsState g_ufs = {};
+
+static bool ufs_wait_reg(uintptr_t base, uint32_t off, uint32_t mask,
+                         uint32_t value, uint32_t timeout_ms) {
+    uint64_t deadline = 0;
+    clock_interval_to_deadline(timeout_ms, kMillisecondScale, &deadline);
+    do {
+        if ((mmio32(base, off) & mask) == value) return true;
+        spin_us(10);
+    } while (mach_absolute_time() < deadline);
+    return false;
+}
+
+static uint32_t ufs_smmu_address_bits(uint32_t code) {
+    switch (code) {
+    case 0: return 32;
+    case 1: return 36;
+    case 2: return 40;
+    case 3: return 42;
+    case 4: return 44;
+    case 5: return 48;
+    default: return 0;
+    }
+}
+
+static const char *ufs_smmu_bypass(UfsState *u, uint16_t stream, uint16_t mask) {
+    uintptr_t smmu = u->smmu;
+    uint32_t idr0 = mmio32(smmu, 0x20);
+    uint32_t idr1 = mmio32(smmu, 0x24);
+    uint32_t idr2 = mmio32(smmu, 0x28);
+    uint32_t groups = idr0 & 0xffu;
+    uint32_t banks = idr1 & 0xffu;
+    uint32_t pages = 1u << (((idr1 >> 28) & 7u) + 1u);
+    uint64_t dma = u->dma_phys;
+    uint64_t bytes = PLANCK_UFS_DMA_BYTES;
+
+    if (!(idr0 & (1u << 30)) || !(idr2 & (1u << 12))) {
+        return "SMMU AArch64 stage 1 unsupported";
+    }
+    for (uint32_t shift = 0; shift <= 8; shift += 4) {
+        uint32_t bits = ufs_smmu_address_bits((idr2 >> shift) & 0xfu);
+        if (!bits || dma >= (1ull << bits) || bytes > (1ull << bits) - dma) {
+            return "DMA exceeds SMMU address width";
+        }
+    }
+    if ((idr1 >> 31) || !groups || pages > 128 || banks < 2 || banks > 128 ||
+        (pages + banks) * 4096u > PLANCK_UFS_SMMU_SIZE) {
+        return "unsupported SMMU geometry";
+    }
+    if (groups > 128) groups = 128;
+
+    unsigned exact = 0xffffffffu;
+    unsigned exact_count = 0;
+    for (unsigned i = 0; i < groups; ++i) {
+        uint32_t smr = mmio32(smmu, 0x800u + 4u * i);
+        if (!(smr & 0x80000000u)) continue;
+        uint32_t smr_id = smr & 0xffffu;
+        uint32_t smr_mask = (smr >> 16) & 0x7fffu;
+        if (smr_id == stream && smr_mask == mask) {
+            exact = i;
+            ++exact_count;
+        } else if (((smr_id ^ stream) & ~(smr_mask | mask) & 0xffffu) == 0) {
+            return "overlapping UFS stream mapping";
+        }
+    }
+    if (exact_count > 1) return "conflicting UFS stream mapping";
+
+    unsigned bank = 0xffffffffu;
+    if (exact_count == 1) {
+        uint32_t s2cr = mmio32(smmu, 0xc00u + 4u * exact);
+        unsigned old_bank = s2cr & 0xffu;
+        if (((s2cr >> 16) & 3u) == 0 && old_bank < banks) {
+            bool shared = false;
+            for (unsigned i = 0; i < groups; ++i) {
+                if (i == exact) continue;
+                uint32_t other_smr = mmio32(smmu, 0x800u + 4u * i);
+                if (!(other_smr & 0x80000000u)) continue;
+                uint32_t other_s2cr = mmio32(smmu, 0xc00u + 4u * i);
+                if (((other_s2cr >> 16) & 3u) == 0 &&
+                    (other_s2cr & 0xffu) == old_bank) {
+                    shared = true;
+                    break;
+                }
+            }
+            if (!shared) {
+                uintptr_t cb = smmu + (pages + old_bank) * 4096u;
+                if (!(mmio32(cb, 0) & 1u)) {
+                    bank = old_bank;
+                }
+            }
+        }
+    }
+    if (bank == 0xffffffffu) {
+        for (unsigned candidate = banks; candidate-- > 0;) {
+            bool used = false;
+            for (unsigned i = 0; i < groups; ++i) {
+                if (i == exact) continue;
+                uint32_t smr = mmio32(smmu, 0x800u + 4u * i);
+                if (!(smr & 0x80000000u)) continue;
+                uint32_t s2cr = mmio32(smmu, 0xc00u + 4u * i);
+                if (((s2cr >> 16) & 3u) == 0 &&
+                    (s2cr & 0xffu) == candidate) {
+                    used = true;
+                    break;
+                }
+            }
+            if (!used) {
+                uintptr_t cb = smmu + (pages + candidate) * 4096u;
+                if (mmio32(cb, 0) & 1u) continue;
+                bank = candidate;
+                break;
+            }
+        }
+    }
+    if (bank == 0xffffffffu) return "no free context bank";
+
+    unsigned slot = exact;
+    if (slot == 0xffffffffu) {
+        for (unsigned i = 0; i < groups; ++i) {
+            if (!(mmio32(smmu, 0x800u + 4u * i) & 0x80000000u)) {
+                slot = i;
+                break;
+            }
+        }
+    }
+    if (slot == 0xffffffffu) return "no free stream-match group";
+
+    uintptr_t cb = smmu + (pages + bank) * 4096u;
+    if (mmio32(cb, 0) != 0) return "SMMU bypass disable readback";
+
+    mmio32_w(smmu, 0x1800u + 4u * bank, 1);
+    mmio32_w(smmu, 0x1000u + 4u * bank, 0x10000u);
+    if (mmio32(smmu, 0x1800u + 4u * bank) != 1 ||
+        mmio32(smmu, 0x1000u + 4u * bank) != 0x10000u ||
+        mmio32(cb, 0) != 0) {
+        return "SMMU VA64 bypass readback";
+    }
+    mmio32_w(smmu, 0xc00u + 4u * slot, bank);
+    if (mmio32(smmu, 0xc00u + 4u * slot) != bank) {
+        return "SMMU stream context readback";
+    }
+    mmio32_w(smmu, 0x800u + 4u * slot, planck_ufs_smr(stream, mask));
+    if (mmio32(smmu, 0x800u + 4u * slot) != planck_ufs_smr(stream, mask) ||
+        mmio32(smmu, 0xc00u + 4u * slot) != bank) {
+        return "SMMU stream mapping readback";
+    }
+    u->smmu_slot = slot;
+    u->smmu_bank = bank;
+    return nullptr;
+}
+
+static bool ufs_stop_queue(UfsState *u) {
+    uint32_t hce = mmio32(u->hc, 0x34);
+    uint32_t hcs = mmio32(u->hc, 0x30);
+    if (!(hce & 1u) || (hcs & 0x0fu) != 0x0fu) {
+        printf("PlanckUfsBlock: controller not ready hce=0x%x hcs=0x%x\n", hce, hcs);
+        return false;
+    }
+    if (mmio32(u->hc, 0x58) || mmio32(u->hc, 0x78)) {
+        printf("PlanckUfsBlock: firmware request outstanding db=0x%x tm=0x%x\n",
+               mmio32(u->hc, 0x58), mmio32(u->hc, 0x78));
+        return false;
+    }
+    uint32_t interrupt = mmio32(u->hc, 0x20);
+    if (interrupt & PLANCK_UFS_FATAL_STATUS) {
+        printf("PlanckUfsBlock: controller error is=0x%x\n", interrupt);
+        return false;
+    }
+    mmio32_w(u->hc, 0x24, 0);
+    mmio32_w(u->hc, 0x60, 0);
+    mmio32_w(u->hc, 0x80, 0);
+    if (!ufs_wait_reg(u->hc, 0x60, 1, 0, 100) ||
+        !ufs_wait_reg(u->hc, 0x80, 1, 0, 100)) {
+        printf("PlanckUfsBlock: request list stop timeout\n");
+        return false;
+    }
+    return true;
+}
+
+static bool ufs_start_queue(UfsState *u) {
+    uint64_t utrl = u->dma_phys + PLANCK_UFS_UTR_LIST_OFFSET;
+    uint64_t tm = u->dma_phys + PLANCK_UFS_TM_OFFSET;
+    mmio32_w(u->hc, 0x50, static_cast<uint32_t>(utrl));
+    mmio32_w(u->hc, 0x54, static_cast<uint32_t>(utrl >> 32));
+    mmio32_w(u->hc, 0x70, static_cast<uint32_t>(tm));
+    mmio32_w(u->hc, 0x74, static_cast<uint32_t>(tm >> 32));
+    if (mmio32(u->hc, 0x50) != static_cast<uint32_t>(utrl) ||
+        mmio32(u->hc, 0x54) != static_cast<uint32_t>(utrl >> 32) ||
+        mmio32(u->hc, 0x70) != static_cast<uint32_t>(tm) ||
+        mmio32(u->hc, 0x74) != static_cast<uint32_t>(tm >> 32)) {
+        printf("PlanckUfsBlock: request list address rejected\n");
+        return false;
+    }
+    uint32_t pending = mmio32(u->hc, 0x20);
+    mmio32_w(u->hc, 0x20, pending);
+    mmio32_w(u->hc, 0x60, 1);
+    mmio32_w(u->hc, 0x80, 1);
+    if (!ufs_wait_reg(u->hc, 0x60, 1, 1, 100) ||
+        !ufs_wait_reg(u->hc, 0x80, 1, 1, 100) ||
+        !ufs_wait_reg(u->hc, 0x30, 7, 7, 100)) {
+        printf("PlanckUfsBlock: request list start timeout\n");
+        return false;
+    }
+    return true;
+}
+
+static bool ufs_clear_ucd(UfsState *u) {
+    if (u->poisoned || !u->hc || !u->dma) return false;
+    if (mmio32(u->hc, 0x58) & 1u) {
+        printf("PlanckUfsBlock: slot busy before command\n");
+        return false;
+    }
+    if (mmio32(u->hc, 0x20) & PLANCK_UFS_FATAL_STATUS) {
+        printf("PlanckUfsBlock: fatal status before command is=0x%x\n",
+               mmio32(u->hc, 0x20));
+        return false;
+    }
+    memset(u->dma + PLANCK_UFS_UCD_OFFSET, 0,
+           PLANCK_UFS_RSP_OFFSET + 512u + 16u);
+    memset(u->dma + PLANCK_UFS_UTR_LIST_OFFSET, 0, 32u);
+    return true;
+}
+
+static IOReturn ufs_submit(UfsState *u, uint32_t direction, uint32_t data_bytes,
+                           uint32_t timeout_us, uint32_t *ocs) {
+    if (ocs) *ocs = 0x0f;
+    if (!u->hc || !u->dma || !timeout_us || data_bytes > PLANCK_UFS_DATA_MAX ||
+        (data_bytes & 3u) ||
+        (data_bytes ? (direction != PLANCK_UFS_UTRD_DIR_TO_DEVICE &&
+                       direction != PLANCK_UFS_UTRD_DIR_FROM_DEVICE)
+                    : direction != PLANCK_UFS_UTRD_DIR_NONE)) {
+        return kIOReturnBadArgument;
+    }
+    if (u->poisoned) return kIOReturnNotReady;
+    if (mmio32(u->hc, 0x58) & 1u) {
+        printf("PlanckUfsBlock: submit doorbell busy\n");
+        u->poisoned = true;
+        u->ready = false;
+        return kIOReturnBusy;
+    }
+    uint32_t interrupt = mmio32(u->hc, 0x20);
+    if (interrupt & PLANCK_UFS_FATAL_STATUS) {
+        printf("PlanckUfsBlock: submit fatal status is=0x%x\n", interrupt);
+        u->poisoned = true;
+        u->ready = false;
+        return kIOReturnIOError;
+    }
+
+    uint32_t *utrd = reinterpret_cast<uint32_t *>(
+        u->dma + PLANCK_UFS_UTR_LIST_OFFSET);
+    uint32_t *prdt = reinterpret_cast<uint32_t *>(
+        u->dma + PLANCK_UFS_UCD_OFFSET + PLANCK_UFS_PRDT_OFFSET);
+    planck_ufs_build_utrd(utrd, prdt,
+                          u->dma_phys + PLANCK_UFS_UCD_OFFSET,
+                          direction, data_bytes,
+                          u->dma_phys + PLANCK_UFS_DATA_OFFSET);
+    dcache_civac(utrd, 32);
+    dcache_civac(u->dma + PLANCK_UFS_UCD_OFFSET,
+                 PLANCK_UFS_RSP_OFFSET + 512u + 16u);
+    if (data_bytes) {
+        dcache_civac(u->dma + PLANCK_UFS_DATA_OFFSET, data_bytes);
+    }
+
+    mmio32_w(u->hc, 0x20, 1);
+    mmio32_w(u->hc, 0x58, 1);
+
+    uint64_t deadline = 0;
+    clock_interval_to_deadline(timeout_us, kMicrosecondScale, &deadline);
+    for (;;) {
+        uint32_t doorbell = mmio32(u->hc, 0x58) & 1u;
+        uint32_t status = mmio32(u->hc, 0x20);
+        if (status & PLANCK_UFS_FATAL_STATUS) {
+            printf("PlanckUfsBlock: fatal completion is=0x%x\n", status);
+            u->poisoned = true;
+            u->ready = false;
+            return kIOReturnIOError;
+        }
+        if (!doorbell) {
+            dcache_ivac(utrd, 32);
+            uint32_t completed = planck_ufs_utrd_ocs(utrd);
+            if (completed != 0x0f) {
+                if (ocs) *ocs = completed;
+                mmio32_w(u->hc, 0x20, 1);
+                dcache_ivac(u->dma + PLANCK_UFS_UCD_OFFSET,
+                            PLANCK_UFS_RSP_OFFSET + 512u);
+                if (data_bytes) {
+                    dcache_ivac(u->dma + PLANCK_UFS_DATA_OFFSET, data_bytes);
+                }
+                return completed == 0 ? kIOReturnSuccess : kIOReturnIOError;
+            }
+        }
+        if (mach_absolute_time() >= deadline) {
+            printf("PlanckUfsBlock: command timeout db=0x%x is=0x%x\n",
+                   mmio32(u->hc, 0x58), mmio32(u->hc, 0x20));
+            u->poisoned = true;
+            u->ready = false;
+            return kIOReturnTimeout;
+        }
+        spin_us(10);
+    }
+}
+
+static IOReturn ufs_scsi(UfsState *u, uint8_t lun, const uint8_t *cdb,
+                         uint32_t cdb_len, uint32_t direction,
+                         uint32_t data_bytes, uint32_t timeout_us,
+                         uint32_t *scsi_status) {
+    if (scsi_status) *scsi_status = 0xffff;
+    if (!cdb || !cdb_len || cdb_len > 16u ||
+        data_bytes > PLANCK_UFS_DATA_MAX || (data_bytes & 3u) ||
+        (data_bytes ? !direction : direction)) {
+        return kIOReturnBadArgument;
+    }
+    if (!ufs_clear_ucd(u)) return kIOReturnNotReady;
+    uint8_t *ucd = u->dma + PLANCK_UFS_UCD_OFFSET;
+    ucd[0] = 0x01;
+    ucd[1] = direction == PLANCK_UFS_UTRD_DIR_FROM_DEVICE ? 0x40 :
+             direction == PLANCK_UFS_UTRD_DIR_TO_DEVICE ? 0x20 : 0x00;
+    ucd[2] = lun;
+    planck_ufs_put_be32(ucd + 12, data_bytes);
+    memcpy(ucd + 16, cdb, cdb_len);
+    uint32_t ocs = 0x0f;
+    IOReturn result = ufs_submit(u, direction, data_bytes, timeout_us, &ocs);
+    if (result != kIOReturnSuccess) return result;
+    uint32_t status = 0;
+    if (!planck_ufs_parse_scsi_response(ucd + PLANCK_UFS_RSP_OFFSET, lun,
+                                        &status)) {
+        printf("PlanckUfsBlock: invalid SCSI response type=0x%x tag=%u lun=%u\n",
+               ucd[PLANCK_UFS_RSP_OFFSET], ucd[PLANCK_UFS_RSP_OFFSET + 3], lun);
+        u->poisoned = true;
+        u->ready = false;
+        return kIOReturnIOError;
+    }
+    if (scsi_status) *scsi_status = status;
+    return status ? kIOReturnIOError : kIOReturnSuccess;
+}
+
+static IOReturn ufs_nop(UfsState *u) {
+    if (!ufs_clear_ucd(u)) return kIOReturnNotReady;
+    uint8_t *ucd = u->dma + PLANCK_UFS_UCD_OFFSET;
+    ucd[3] = 1;
+    uint32_t ocs = 0x0f;
+    IOReturn result = ufs_submit(u, PLANCK_UFS_UTRD_DIR_NONE, 0,
+                                 200000, &ocs);
+    if (result != kIOReturnSuccess) return result;
+    const uint8_t *rsp = ucd + PLANCK_UFS_RSP_OFFSET;
+    if (!planck_ufs_response_header_valid(rsp, 0x20, 1, 0) ||
+        rsp[6] || rsp[7] || rsp[10] || rsp[11]) {
+        return kIOReturnIOError;
+    }
+    return kIOReturnSuccess;
+}
+
+static IOReturn ufs_query_read(UfsState *u, uint8_t opcode, uint8_t idn,
+                               uint32_t *value) {
+    if (!value || (opcode != 3 && opcode != 5)) return kIOReturnBadArgument;
+    if (!ufs_clear_ucd(u)) return kIOReturnNotReady;
+    uint8_t *ucd = u->dma + PLANCK_UFS_UCD_OFFSET;
+    ucd[0] = 0x16;
+    ucd[3] = 1;
+    ucd[5] = 1;
+    ucd[12] = opcode;
+    ucd[13] = idn;
+    uint32_t ocs = 0x0f;
+    IOReturn result = ufs_submit(u, PLANCK_UFS_UTRD_DIR_NONE, 0,
+                                 200000, &ocs);
+    if (result != kIOReturnSuccess) return result;
+    const uint8_t *rsp = ucd + PLANCK_UFS_RSP_OFFSET;
+    if (!planck_ufs_response_header_valid(rsp, 0x36, 1, 0) ||
+        rsp[10] || rsp[11] || rsp[12] != opcode || rsp[13] != idn ||
+        rsp[14] || rsp[15] || rsp[6]) {
+        return kIOReturnIOError;
+    }
+    *value = planck_ufs_be32(rsp + 20);
+    return kIOReturnSuccess;
+}
+
+static bool ufs_tur_ready(UfsState *u) {
+    for (unsigned attempt = 0; attempt < 20; ++attempt) {
+        uint8_t cdb[6];
+        uint32_t status = 0xffff;
+        planck_ufs_make_tur(cdb);
+        if (ufs_scsi(u, 0, cdb, sizeof(cdb), PLANCK_UFS_UTRD_DIR_NONE,
+                     0, 200000, &status) == kIOReturnSuccess) {
+            return true;
+        }
+        if (u->poisoned) return false;
+        spin_us(10000);
+    }
+    return false;
+}
+
+static bool ufs_bringup(UfsState *u) {
+    memset(u, 0, sizeof(*u));
+    printf("PlanckUfsBlock: early UFS bringup starting...\n");
+    u->hc = ml_io_map(PLANCK_UFS_HC_BASE, PLANCK_UFS_HC_SIZE);
+    u->smmu = ml_io_map(PLANCK_UFS_SMMU_BASE, PLANCK_UFS_SMMU_SIZE);
+    if (!u->hc || !u->smmu) {
+        printf("PlanckUfsBlock: MMIO map failed hc=%p smmu=%p\n",
+               reinterpret_cast<void *>(u->hc),
+               reinterpret_cast<void *>(u->smmu));
+        return false;
+    }
+    u->dma = g_ufs_dma;
+    u->dma_phys = kvtophys(reinterpret_cast<uintptr_t>(g_ufs_dma));
+    if (!u->dma_phys || (u->dma_phys & 4095ull)) {
+        printf("PlanckUfsBlock: DMA alignment invalid phys=0x%llx\n",
+               static_cast<unsigned long long>(u->dma_phys));
+        return false;
+    }
+    for (size_t off = 0; off < PLANCK_UFS_DMA_BYTES; off += 4096u) {
+        if (kvtophys(reinterpret_cast<uintptr_t>(g_ufs_dma + off)) !=
+            u->dma_phys + off) {
+            printf("PlanckUfsBlock: DMA not contiguous at 0x%zx\n", off);
+            return false;
+        }
+    }
+    uint32_t cap = mmio32(u->hc, 0x00);
+    if (!(cap & 0x01000000u) &&
+        u->dma_phys + PLANCK_UFS_DMA_BYTES > 0x100000000ull) {
+        printf("PlanckUfsBlock: DMA above 32-bit controller window\n");
+        return false;
+    }
+    printf("PlanckUfsBlock: controller cap=0x%x ver=0x%x hcs=0x%x hce=0x%x dma=0x%llx\n",
+           cap, mmio32(u->hc, 0x08), mmio32(u->hc, 0x30),
+           mmio32(u->hc, 0x34), static_cast<unsigned long long>(u->dma_phys));
+    memset(g_ufs_dma, 0, sizeof(g_ufs_dma));
+    dcache_civac(g_ufs_dma, sizeof(g_ufs_dma));
+    if (!ufs_stop_queue(u)) return false;
+    const char *smmu_error = ufs_smmu_bypass(
+        u, PLANCK_UFS_STREAM_ID, PLANCK_UFS_STREAM_MASK);
+    if (smmu_error) {
+        printf("PlanckUfsBlock: SMMU bypass failed: %s\n", smmu_error);
+        return false;
+    }
+    printf("PlanckUfsBlock: SMMU bypass stream=0x%x mask=0x%x slot=%u bank=%u\n",
+           PLANCK_UFS_STREAM_ID, PLANCK_UFS_STREAM_MASK,
+           u->smmu_slot, u->smmu_bank);
+    if (!ufs_start_queue(u)) return false;
+    if (ufs_nop(u) != kIOReturnSuccess) {
+        printf("PlanckUfsBlock: NOP OUT failed\n");
+        return false;
+    }
+    uint32_t power = 0;
+    IOReturn query = ufs_query_read(u, 0x03, 0x02, &power);
+    printf("PlanckUfsBlock: power query result=0x%x power=0x%x\n",
+           static_cast<unsigned>(query), power);
+    if (query == kIOReturnSuccess && (power & 0xffu) != 0x11u) {
+        uint8_t ssu[6];
+        uint32_t status = 0xffff;
+        planck_ufs_make_start_stop(ssu);
+        IOReturn wake = ufs_scsi(u, 0xd0, ssu, sizeof(ssu),
+                                 PLANCK_UFS_UTRD_DIR_NONE, 0,
+                                 500000, &status);
+        printf("PlanckUfsBlock: START STOP UNIT result=0x%x scsi=0x%x\n",
+               static_cast<unsigned>(wake), status);
+        if (wake != kIOReturnSuccess) return false;
+        spin_us(50000);
+    }
+    if (!ufs_tur_ready(u)) {
+        if (query != kIOReturnSuccess) {
+            uint8_t ssu[6];
+            uint32_t status = 0xffff;
+            planck_ufs_make_start_stop(ssu);
+            IOReturn wake = ufs_scsi(u, 0xd0, ssu, sizeof(ssu),
+                                     PLANCK_UFS_UTRD_DIR_NONE, 0,
+                                     500000, &status);
+            printf("PlanckUfsBlock: fallback wake result=0x%x scsi=0x%x\n",
+                   static_cast<unsigned>(wake), status);
+            if (wake == kIOReturnSuccess) {
+                spin_us(50000);
+                if (ufs_tur_ready(u)) goto lun_ready;
+            }
+        }
+        printf("PlanckUfsBlock: LUN 0 not ready\n");
+        return false;
+    }
+lun_ready:
+    {
+        uint8_t cdb[10];
+        uint32_t status = 0xffff;
+        planck_ufs_make_read_capacity10(cdb);
+        IOReturn capacity = ufs_scsi(
+            u, 0, cdb, sizeof(cdb), PLANCK_UFS_UTRD_DIR_FROM_DEVICE,
+            8, 500000, &status);
+        if (capacity != kIOReturnSuccess) {
+            printf("PlanckUfsBlock: READ CAPACITY failed result=0x%x scsi=0x%x\n",
+                   static_cast<unsigned>(capacity), status);
+            return false;
+        }
+        uint32_t block_size = 0;
+        uint64_t blocks = planck_ufs_capacity_blocks(
+            u->dma + PLANCK_UFS_DATA_OFFSET, &block_size);
+        if (!blocks || (block_size != 512 && block_size != 4096)) {
+            printf("PlanckUfsBlock: unsupported geometry blocks=%llu block=%u\n",
+                   static_cast<unsigned long long>(blocks), block_size);
+            return false;
+        }
+        u->block_size = block_size;
+        u->total_blocks = blocks;
+    }
+    u->ready = true;
+    printf("PlanckUfsBlock: READY blocks=%llu blkSz=%u (~%llu MiB)\n",
+           static_cast<unsigned long long>(u->total_blocks), u->block_size,
+           static_cast<unsigned long long>(
+               (u->total_blocks * u->block_size) >> 20));
+    return true;
 }
 
 extern "C" volatile int planck_screen_muted;
@@ -1385,13 +1921,186 @@ public:
 
 OSDefineMetaClassAndStructors(PlanckXhciBlock, IOBlockStorageDevice)
 
+class PlanckUfsBlock : public IOBlockStorageDevice {
+    OSDeclareDefaultStructors(PlanckUfsBlock)
+    IOLock *gate = nullptr;
+    uint32_t io_count = 0;
+
+public:
+    bool start(IOService *provider) override {
+        if (!IOBlockStorageDevice::start(provider)) return false;
+        if (!g_ufs.ready || !g_ufs.total_blocks) {
+            printf("PlanckUfsBlock: start() skipped (no internal UFS)\n");
+            return false;
+        }
+        if (!g_ufs.gate) {
+            g_ufs.gate = IOLockAlloc();
+        }
+        gate = g_ufs.gate;
+        if (!gate) return false;
+        g_planck_ufs_block = this;
+        setProperty("device-type", "Generic");
+        OSReturn r_sf = OSKext::loadKextWithIdentifier(
+            "com.apple.iokit.IOStorageFamily", false, false,
+            kOSKextExcludeNone, kOSKextExcludeNone, nullptr);
+        OSReturn r_apfs = OSKext::loadKextWithIdentifier(
+            "com.apple.filesystems.apfs", false, false,
+            kOSKextExcludeNone, kOSKextExcludeNone, nullptr);
+        printf("PlanckUfsBlock: start() OK sf=0x%x apfs=0x%x blocks=%llu blkSz=%u\n",
+               (unsigned)r_sf, (unsigned)r_apfs,
+               (unsigned long long)g_ufs.total_blocks, g_ufs.block_size);
+        registerService();
+        return true;
+    }
+
+    void free() override {
+        if (g_planck_ufs_block == this) g_planck_ufs_block = nullptr;
+        gate = nullptr;
+        IOBlockStorageDevice::free();
+    }
+
+    IOReturn doEjectMedia() override { return kIOReturnUnsupported; }
+    IOReturn doFormatMedia(UInt64) override { return kIOReturnUnsupported; }
+    UInt32 doGetFormatCapacities(UInt64 *, UInt32) const override { return 0; }
+    char *getVendorString() override { return const_cast<char *>("Planck"); }
+    char *getProductString() override { return const_cast<char *>("Internal UFS"); }
+    char *getRevisionString() override { return const_cast<char *>("1.0"); }
+    char *getAdditionalDeviceInfoString() override {
+        return const_cast<char *>("SDM845 UFSHCI / SCSI LUN 0");
+    }
+    IOReturn reportBlockSize(UInt64 *value) override {
+        *value = g_ufs.block_size;
+        printf("PlanckUfsBlock: reportBlockSize=%u\n", g_ufs.block_size);
+        return kIOReturnSuccess;
+    }
+    IOReturn reportEjectability(bool *value) override {
+        *value = false;
+        return kIOReturnSuccess;
+    }
+    IOReturn reportMaxValidBlock(UInt64 *value) override {
+        *value = g_ufs.total_blocks ? g_ufs.total_blocks - 1 : 0;
+        printf("PlanckUfsBlock: reportMaxValidBlock=%llu\n",
+               (unsigned long long)*value);
+        return kIOReturnSuccess;
+    }
+    IOReturn reportMediaState(bool *present, bool *changed) override {
+        *present = g_ufs.ready;
+        if (changed) *changed = false;
+        printf("PlanckUfsBlock: reportMediaState present=%u\n",
+               g_ufs.ready ? 1u : 0u);
+        return kIOReturnSuccess;
+    }
+    IOReturn reportRemovability(bool *value) override {
+        *value = false;
+        return kIOReturnSuccess;
+    }
+    IOReturn reportWriteProtection(bool *value) override {
+        *value = false;
+        return kIOReturnSuccess;
+    }
+    IOReturn doSynchronizeCache() override {
+        if (!g_ufs.ready || !gate) return kIOReturnNotReady;
+        uint8_t cdb[10];
+        uint32_t status = 0xffff;
+        planck_ufs_make_sync_cache10(cdb);
+        IOLockLock(gate);
+        IOReturn result = ufs_scsi(&g_ufs, 0, cdb, sizeof(cdb),
+                                   PLANCK_UFS_UTRD_DIR_NONE, 0,
+                                   1000000, &status);
+        IOLockUnlock(gate);
+        return result;
+    }
+    IOReturn doSynchronize(UInt64, UInt64, IOOptionBits) override {
+        return doSynchronizeCache();
+    }
+    IOReturn getWriteCacheState(bool *value) override {
+        *value = false;
+        return kIOReturnSuccess;
+    }
+    IOReturn setWriteCacheState(bool) override {
+        return kIOReturnUnsupported;
+    }
+
+    IOReturn doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block,
+                              UInt64 count, IOStorageAttributes *,
+                              IOStorageCompletion *completion) override {
+        if (!buffer || !completion || !completion->action || !count ||
+            !g_ufs.ready || !gate || !g_ufs.block_size ||
+            block >= g_ufs.total_blocks ||
+            count > g_ufs.total_blocks - block ||
+            count > ~static_cast<UInt64>(0) / g_ufs.block_size) {
+            return kIOReturnBadArgument;
+        }
+        UInt64 total_bytes = count * g_ufs.block_size;
+        if (block > 0xffffffffull || buffer->getLength() < total_bytes) {
+            return kIOReturnBadArgument;
+        }
+        bool is_read = (buffer->getDirection() == kIODirectionIn);
+        uint32_t max_blocks = PLANCK_UFS_DATA_MAX / g_ufs.block_size;
+        uint64_t done = 0;
+        IOReturn result = kIOReturnSuccess;
+
+        while (done < count) {
+            UInt64 remaining = count - done;
+            uint32_t blocks = remaining > max_blocks
+                ? max_blocks : static_cast<uint32_t>(remaining);
+            uint64_t lba = block + done;
+            if (lba > 0xffffffffull || lba + blocks - 1 > 0xffffffffull) {
+                result = kIOReturnBadArgument;
+                break;
+            }
+            uint32_t data_bytes = blocks * g_ufs.block_size;
+            size_t offset = static_cast<size_t>(
+                done * static_cast<uint64_t>(g_ufs.block_size));
+            uint8_t cdb[10];
+            planck_ufs_make_rw10(cdb, !is_read, static_cast<uint32_t>(lba),
+                                 static_cast<uint16_t>(blocks));
+            IOLockLock(gate);
+            if (!is_read &&
+                buffer->readBytes(offset, g_ufs.dma + PLANCK_UFS_DATA_OFFSET,
+                                  data_bytes) != data_bytes) {
+                result = kIOReturnIOError;
+                IOLockUnlock(gate);
+                break;
+            }
+            uint32_t status = 0xffff;
+            result = ufs_scsi(
+                &g_ufs, 0, cdb, sizeof(cdb),
+                is_read ? PLANCK_UFS_UTRD_DIR_FROM_DEVICE
+                        : PLANCK_UFS_UTRD_DIR_TO_DEVICE,
+                data_bytes, 1000000, &status);
+            if (result == kIOReturnSuccess && is_read &&
+                buffer->writeBytes(offset, g_ufs.dma + PLANCK_UFS_DATA_OFFSET,
+                                   data_bytes) != data_bytes) {
+                result = kIOReturnIOError;
+            }
+            IOLockUnlock(gate);
+            if (result != kIOReturnSuccess) break;
+            done += blocks;
+        }
+
+        ++io_count;
+        if (io_count <= 8 || result != kIOReturnSuccess) {
+            printf("PlanckUfsBlock: IO#%u %s lba=%llu cnt=%llu res=0x%x\n",
+                   io_count, is_read ? "R" : "W",
+                   (unsigned long long)block, (unsigned long long)count,
+                   static_cast<unsigned>(result));
+        }
+        completion->action(completion->target, completion->parameter, result,
+                           done * g_ufs.block_size);
+        return kIOReturnSuccess;
+    }
+};
+
+OSDefineMetaClassAndStructors(PlanckUfsBlock, IOBlockStorageDevice)
+
 namespace {
 
 static bool media_belongs_to_planck(IOService *media) {
-    if (!media || !g_planck_block) return false;
+    if (!media || (!g_planck_block && !g_planck_ufs_block)) return false;
     IOService *cur = media;
     for (int depth = 0; depth < 16 && cur; ++depth) {
-        if (cur == g_planck_block) return true;
+        if (cur == g_planck_block || cur == g_planck_ufs_block) return true;
         cur = cur->getProvider();
     }
     return false;
@@ -1472,6 +2181,21 @@ static void planck_xhci_startup(void) {
     }
 }
 
+static void planck_ufs_startup(void) {
+    if (!ufs_bringup(&g_ufs)) {
+        printf("PlanckUfsBlock: internal UFS unavailable; continuing without it\n");
+        return;
+    }
+    if (!g_ufs.gate) {
+        g_ufs.gate = IOLockAlloc();
+    }
+    if (!g_ufs.gate) {
+        printf("PlanckUfsBlock: gate allocation failed; disabling UFS\n");
+        g_ufs.ready = false;
+    }
+}
+
+STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, planck_ufs_startup);
 STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, planck_xhci_startup);
 
 } // namespace
@@ -1609,6 +2333,7 @@ command.extend([
     '-mgeneral-regs-only',
     '-I', str(ROOT / '.cache/xnu-work/osfmk'),
     '-I', str(ROOT / 'build/storage-abi/include'),
+    '-I', str(ROOT / 'drivers/PlanckUfs'),
 ])
 
 subprocess.run(command, cwd=record['directory'], check=True)
