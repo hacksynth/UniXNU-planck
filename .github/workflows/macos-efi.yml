@@ -69,7 +69,7 @@ jobs:
           [ "$(git -C edk2 rev-parse HEAD)" = "$EDK2_COMMIT" ]
 
       - name: Install host tools
-        run: brew install llvm
+        run: brew install llvm lld
 
       - name: Fetch Mu_Basecore build submodules
         run: |
@@ -80,8 +80,6 @@ jobs:
 
       - name: Build BOOTAA64.EFI and DarwinBoot.efi
         run: |
-          llvm_bin="$(brew --prefix llvm)/bin/"
-          export CLANG_BIN="$llvm_bin"
           bash ./device/scripts/build-planck-efi.sh \
             --unixnu-src src \
             --edk2 edk2 \

@@ -74,7 +74,6 @@ git -C mu_basecore submodule update --init --depth 1 \
   MdePkg/Library/MipiSysTLib/mipisyst \
   BaseTools/Source/C/BrotliCompress/brotli
 
-export CLANG_BIN="$(brew --prefix llvm)/bin/"   # macOS; adjust on Linux
 bash scripts/build-planck-efi.sh \
   --unixnu-src unixnu \
   --edk2 mu_basecore \
@@ -84,7 +83,9 @@ bash scripts/build-planck-efi.sh \
 
 The script verifies all three source revisions before building. It stages
 `UniXNU.efi` as `EFI/BOOT/BOOTAA64.EFI` and runs the DarwinBoot build with
-the same Mu_Basecore tree.
+the same Mu_Basecore tree. On macOS it requires `brew install llvm lld` and
+assembles a combined `CLANG_BIN` directory automatically; on Linux those four
+LLVM tools must be available on `PATH`, or `CLANG_BIN` must be set explicitly.
 
 ## Stage a complete ESP
 

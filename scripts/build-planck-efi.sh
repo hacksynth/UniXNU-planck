@@ -16,8 +16,9 @@ usage() {
 Usage: build-planck-efi.sh --unixnu-src DIR --edk2 DIR --out DIR [--target DEBUG|RELEASE]
 
 The UniXNU tree must also contain drivers/DarwinBoot at the pinned DarwinBoot
-commit.  CLANG_BIN may point at an LLVM bin directory; otherwise clang's
-directory is used.  JOBS defaults to the host CPU count.
+commit.  CLANG_BIN may point at a directory containing clang, lld-link,
+llvm-lib and llvm-rc.  Otherwise the script assembles that directory from
+Homebrew (macOS) or PATH (Linux).  JOBS defaults to the host CPU count.
 EOF
   exit "${1:-2}"
 }
@@ -72,19 +73,6 @@ for required in \
   }
 done
 
-if [ -z "${CLANG_BIN:-}" ]; then
-  clang=$(command -v clang || true)
-  [ -n "$clang" ] || { echo "error: clang not found; set CLANG_BIN" >&2; exit 1; }
-  CLANG_BIN=$(cd "$(dirname "$clang")" && pwd)
-fi
-CLANG_BIN=${CLANG_BIN%/}/
-for tool in clang lld-link llvm-lib llvm-rc; do
-  [ -x "$CLANG_BIN$tool" ] || {
-    echo "error: $tool not found in CLANG_BIN=$CLANG_BIN" >&2
-    exit 1
-  }
-done
-
 if [ -n "${JOBS:-}" ]; then
   jobs=$JOBS
 elif command -v getconf >/dev/null 2>&1; then
@@ -100,6 +88,52 @@ fi
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/planck-efi.XXXXXX")
 trap 'rm -rf "$work"' EXIT
+
+if [ -z "${CLANG_BIN:-}" ]; then
+  toolchain="$work/toolchain"
+  mkdir -p "$toolchain"
+  if [ "$(uname -s)" = Darwin ] && command -v brew >/dev/null 2>&1; then
+    llvm_prefix=$(brew --prefix llvm 2>/dev/null) || {
+      echo "error: Homebrew llvm is required: brew install llvm lld" >&2
+      exit 1
+    }
+    lld_prefix=$(brew --prefix lld 2>/dev/null) || {
+      echo "error: Homebrew lld is required: brew install llvm lld" >&2
+      exit 1
+    }
+    for tool in clang llvm-lib llvm-rc; do
+      source_tool="$llvm_prefix/bin/$tool"
+      [ -x "$source_tool" ] || {
+        echo "error: $source_tool not found; reinstall Homebrew llvm" >&2
+        exit 1
+      }
+      ln -s "$source_tool" "$toolchain/$tool"
+    done
+    source_tool="$lld_prefix/bin/lld-link"
+    [ -x "$source_tool" ] || {
+      echo "error: $source_tool not found; reinstall Homebrew lld" >&2
+      exit 1
+    }
+    ln -s "$source_tool" "$toolchain/lld-link"
+  else
+    for tool in clang lld-link llvm-lib llvm-rc; do
+      source_tool=$(command -v "$tool" || true)
+      [ -n "$source_tool" ] || {
+        echo "error: $tool not found; set CLANG_BIN or install the LLVM tools" >&2
+        exit 1
+      }
+      ln -s "$source_tool" "$toolchain/$tool"
+    done
+  fi
+  CLANG_BIN="$toolchain/"
+fi
+CLANG_BIN=${CLANG_BIN%/}/
+for tool in clang lld-link llvm-lib llvm-rc; do
+  [ -x "$CLANG_BIN$tool" ] || {
+    echo "error: $tool not found in CLANG_BIN=$CLANG_BIN" >&2
+    exit 1
+  }
+done
 
 env \
   UNIXNU_EDK2="$EDK2" \
