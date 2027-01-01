@@ -99,6 +99,7 @@ python3 scripts/make-planck-esp.py \
   --kernel out/planck/kernel/kernel.macho \
   --trustcache path/to/21H461.trustcache \
   --gpu-addon path/to/kernel.macho.gpuaddon \
+  --wcn3990-firmware-dir path/to/wcn3990 \
   --physical-data \
   --out runtime2/esp
 ```
@@ -106,6 +107,10 @@ python3 scripts/make-planck-esp.py \
 This command creates the ADT with the root-volume match UUID, all
 `board.toml` kernel arguments, and the configured display text fixups. It
 also adds the GPU-addon handoff placeholder when `--gpu-addon` is supplied.
+`--wcn3990-firmware-dir` is optional and copies the user-supplied
+`qcdsp1v2850.mbn` and `qcdsp2850.mbn` files without embedding them in the
+repository or release archive. If present, it also copies `board-2.bin` or
+`bdwlan.bin`, `firmware-5.bin`, `modemst1`, `modemst2`, `fsc`, and `fsg`.
 The resulting tree is:
 
 ```text
@@ -122,11 +127,64 @@ runtime2/esp/
         kernel.macho.adt
         kernel.macho.trustcache
         kernel.macho.gpuaddon       # when supplied
+      firmware/
+        wcn3990/
+          qcdsp1v2850.mbn           # user-supplied, optional
+          qcdsp2850.mbn             # user-supplied, optional
+          board-2.bin               # user-supplied, optional
+          bdwlan.bin                # user-supplied, optional
+          firmware-5.bin            # user-supplied, optional
+          modemst1                  # user-supplied, optional
+          modemst2                  # user-supplied, optional
+          fsc                       # user-supplied, optional
+          fsg                       # user-supplied, optional
 ```
 
 The full desktop configuration requests `gpu-addon=1`; omitting the matching
 addon is suitable only for bring-up. Use `--physical-data` when the Data
 volume is a partition rather than a Data ramdisk seed.
+
+## WCN3990 bring-up
+
+The current Wi-Fi implementation is a control-plane bring-up, not a working
+network driver. Supplying firmware alone does not create `en0` or join a
+network.
+
+The opt-in worker is controlled with two kernel arguments:
+
+- `planck-wifi=1` parses the SMEM layout, SMP2P state, and the MBA/MPSS ELF
+  metadata from the USB ESP without starting the modem.
+- `planck-wifi=2` additionally programs the modem RPMh resources, loads MBA
+  and MPSS firmware, performs the SCM ownership transitions, resets the MSS,
+  and waits for the SMP2P ready/handover state.
+- `planck-wifi=3` additionally starts GLINK and QRTR, serves RMTFS requests,
+  runs the WLFW handshake, downloads the selected BDF, applies WLAN
+  configuration, and enters WLAN mission mode.
+- `planck-wifi=4` additionally programs the WLAN SMMU, CE rings, HTC services,
+  WMI-TLV pdev/vdev setup, and HTT receive resources, then runs a diagnostic
+  passive scan. The log reports channel, beacon, band, SNR, and noise/activity
+  evidence. It does not associate or bring up `en0`.
+
+For example, append `--kernel-arg planck-wifi=4` to `make-planck-esp.py` and
+place the required user-supplied files at:
+
+```text
+EFI/UniXNU/firmware/wcn3990/qcdsp1v2850.mbn
+EFI/UniXNU/firmware/wcn3990/qcdsp2850.mbn
+```
+
+Optional files in the same directory are `board-2.bin` (with calibration
+variant `Huawei_Planck`) or `bdwlan.bin`, `firmware-5.bin`, `modemst1`,
+`modemst2`, `fsc`, and `fsg`. The modem EFS images are read on demand through
+RMTFS; writes from the modem stay in RAM and are not written back to the USB
+ESP.
+
+The worker runs in a background kernel thread and prints `PlanckWifi:` log
+lines, so a firmware or ownership failure does not block the rest of boot.
+Mode 4 stops after the diagnostic scan. The IONetworking interface layer and
+the station management, association, encryption, DHCP, and packet-I/O paths
+needed to create and use `en0` are not implemented. Hardware validation of the
+SMMU/CE scan path is also still required before Wi-Fi can be used normally.
 
 ## APFS volume requirements
 

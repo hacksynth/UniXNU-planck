@@ -1,0 +1,21 @@
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -692,6 +692,18 @@ bsd_init(void)
+ 	 */
+ 	bsd_init_kprintf("calling IOKitInitializeTime\n");
+ 	IOKitInitializeTime();
++	{
++		extern void planck_wifi_boot(void) __attribute__((weak_import));
++
++		/*
++		 * The planck Wi-Fi worker is opt-in through planck-wifi=<mode>.
++		 * Keep this reference weak so kernels built without the WCN3990
++		 * archive retain the same boot path.
++		 */
++		if (planck_wifi_boot != (void (*)(void))0) {
++			planck_wifi_boot();
++		}
++	}
+ 
+ 	/* Initialize the file systems. */
+ 	bsd_init_kprintf("calling vfsinit\n");

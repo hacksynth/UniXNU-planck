@@ -56,7 +56,7 @@ jobs:
           p = Path("src/scripts/build-xnu-4k-baseline.sh")
           s = p.read_text()
           old = "for LATE_PATCH in \"$ROOT/patches/xnu/zzz-boot-progress.patch\""
-          new = "for LATE_PATCH in \"$ROOT/patches/xnu/zzz-planck-xhci-personality.patch\" \"$ROOT/patches/xnu/zzz-boot-progress.patch\""
+          new = "for LATE_PATCH in \"$ROOT/patches/xnu/zzz-planck-xhci-personality.patch\" \"$ROOT/patches/xnu/zzz-planck-wifi.patch\" \"$ROOT/patches/xnu/zzz-boot-progress.patch\""
           assert old in s, "LATE_PATCH marker not found"
           p.write_text(s.replace(old, new, 1))
           '
@@ -72,6 +72,9 @@ jobs:
             brew install unifdef
             echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
           fi
+
+      - name: Test planck Wi-Fi core
+        run: python3 device/scripts/test-planck-wifi.py
 
       - name: Report the runner toolchain
         run: |

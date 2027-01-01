@@ -149,6 +149,8 @@ struct XhciState {
 
 static XhciState g_xhci = {};
 static IOService *g_planck_block = nullptr;
+static IOLock *g_xhci_gate = nullptr;
+static uint64_t g_esp_lba = 0;
 
 static inline uint32_t slot_dev_ctx_off(uint32_t slot) {
     return kOffDevCtx0 + (slot - 1) * 4096u;
@@ -895,6 +897,7 @@ static void bootlog_locate_usb(XhciState *x) {
 
     uint64_t fat_lba = p1_lba + rsvd;
     uint64_t data_lba = fat_lba + static_cast<uint64_t>(nfats) * fatsz;
+    __atomic_store_n(&g_esp_lba, p1_lba, __ATOMIC_RELEASE);
 
     uint32_t efi_clus = 0, uni_clus = 0, log_clus = 0, log_size = 0;
     if (!fat32_find_entry(x, fat_lba, data_lba, spc, root_clus, "EFI        ", &efi_clus, nullptr)) return;
@@ -1132,7 +1135,10 @@ public:
         }
         xhci = &g_xhci;
         g_planck_block = this;
-        gate = IOLockAlloc();
+        if (!g_xhci_gate) {
+            g_xhci_gate = IOLockAlloc();
+        }
+        gate = g_xhci_gate;
         if (!gate) return false;
         g_bootlog_gate = gate;
         if (g_bootlog_start_lba) {
@@ -1176,7 +1182,7 @@ public:
     }
 
     void free() override {
-        if (gate) { IOLockFree(gate); gate = nullptr; }
+        gate = nullptr;
         IOBlockStorageDevice::free();
     }
 
@@ -1458,6 +1464,10 @@ static void planck_xhci_startup(void) {
     if (!xhci_bringup(&g_xhci)) {
         printf("PlanckXhciBlock: early xHCI bringup found no mass storage\n");
     } else {
+        if (!g_xhci_gate) {
+            g_xhci_gate = IOLockAlloc();
+        }
+        g_bootlog_gate = g_xhci_gate;
         bootlog_locate_usb(&g_xhci);
     }
 }
@@ -1467,6 +1477,41 @@ STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, planck_xhci_startup);
 } // namespace
 
 extern "C" {
+
+int planck_usb_esp_lba(uint64_t *lba) {
+    uint64_t value;
+    if (!lba || !g_xhci.ready) return 0;
+    value = __atomic_load_n(&g_esp_lba, __ATOMIC_ACQUIRE);
+    if (!value) return 0;
+    *lba = value;
+    return 1;
+}
+
+int planck_usb_read_esp(uint64_t rel_lba, uint32_t blocks, void *buffer) {
+    uint64_t esp_lba;
+    uint8_t *output = static_cast<uint8_t *>(buffer);
+    uint32_t done = 0;
+
+    if (!output || !blocks || !g_xhci.ready || !g_xhci_gate) return 0;
+    esp_lba = __atomic_load_n(&g_esp_lba, __ATOMIC_ACQUIRE);
+    if (!esp_lba || rel_lba > g_xhci.total_blocks ||
+        blocks > g_xhci.total_blocks - rel_lba) {
+        return 0;
+    }
+    IOLockLock(g_xhci_gate);
+    while (done < blocks) {
+        uint32_t chunk = blocks - done;
+        if (chunk > 64u) chunk = 64u;
+        if (!xhci_rw_raw(&g_xhci, esp_lba + rel_lba + done, chunk,
+                         output + static_cast<size_t>(done) * 512u, true)) {
+            IOLockUnlock(g_xhci_gate);
+            return 0;
+        }
+        done += chunk;
+    }
+    IOLockUnlock(g_xhci_gate);
+    return 1;
+}
 
 int native_verified_block_root_authorized(dev_t device) {
     IOService *media = find_media_by_dev(device);

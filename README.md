@@ -24,7 +24,8 @@ power-management paths, or GPU workloads are stable.
 | Battery | Status reporting / bring-up | The planck EC on QUPv3 I2C7 publishes presence, AC, charging state, percentage, voltage, current, and cycle count through `IOPMPowerSource`. Charge control and fuel-gauge calibration are not implemented. |
 | Power management | Partial | Minimal ApplePMGR/ApplePMGRNub compatibility publication, plus shutdown/restart through PS_HOLD and PSCI. Suspend/resume is disabled; clocks, regulators, thermal management, and complete power management are not implemented. |
 | External keyboard / trackpad / USB HID | Not implemented | `PlanckHidInput` is a virtual HID device for the touchscreen and buttons. There is no physical keyboard, trackpad, or general USB-HID device driver. |
-| Wi-Fi / Bluetooth | Not implemented | No board-level WCN3990 or Bluetooth driver is present. Providing WCN3990 firmware does not currently enable either subsystem. |
+| Wi-Fi | Bring-up foundation / not usable | An opt-in WCN3990/MPSS path can read user-supplied firmware from the USB ESP, boot WLFW, program the WLAN SMMU, and exercise the CE/HTC/WMI-TLV/HTT scan path. Mode 4 can scan and report 2.4/5 GHz beacon activity, but station association, the `en0` interface, DHCP, WPA, and packet I/O are not implemented. |
+| Bluetooth | Not implemented | No WCN3990 Bluetooth transport, firmware loader, HCI, or host stack integration is present. |
 | Audio | Not implemented | No speaker, headphone, microphone, or audio-codec driver is present. Prelinked Apple audio modules and runtime fixups do not make planck audio hardware usable. |
 | Camera / sensors | Not implemented | No camera, accelerometer, ambient-light, or other sensor driver is present. |
 | USB-C video / power delivery | Not implemented | DisplayPort Alt Mode, USB Power Delivery, and USB-C charging are not supported. |
@@ -41,8 +42,16 @@ separately:
   `scripts/build-planck-adreno630.py`.
 - Apple inputs: the 21H461 kernelcache/trust cache and the APFS `OS`,
   `SystemOS`, and `Data` volume contents.
-- WCN3990 firmware is also not distributed. It is not used by any current board
-  driver and will only become relevant when Wi-Fi/Bluetooth support is added.
+- WCN3990 firmware is also not distributed. The opt-in Wi-Fi bring-up path
+  expects user-supplied `qcdsp1v2850.mbn` and `qcdsp2850.mbn` under
+  `EFI/UniXNU/firmware/wcn3990/` on the boot ESP. It can also use optional
+  `board-2.bin` or `bdwlan.bin`, `firmware-5.bin`, `modemst1`, `modemst2`,
+  `fsc`, and `fsg` from the same directory. Pass
+  `--wcn3990-firmware-dir DIR` to `scripts/make-planck-esp.py` or
+  `scripts/make-usb-root-image.sh` to copy them into a locally assembled ESP.
+  The EFI release archive never includes firmware. Mode 3 reaches the WLFW
+  control plane. Mode 4 additionally runs WLAN SMMU/CE/HTC/WMI/HTT setup and a
+  diagnostic scan, but neither mode creates a working Wi-Fi interface.
 
 ## USB-C SSD boot
 

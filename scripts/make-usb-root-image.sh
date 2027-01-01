@@ -14,6 +14,7 @@ Usage:
   make-usb-root-image.sh --kernel FILE --out IMAGE --loader-dir DIR \
     --trustcache FILE --root-image FILE \
     [--systemos-image FILE --data-image FILE] [--gpu-addon FILE] \
+    [--wcn3990-firmware-dir DIR] \
     [--root-uuid UUID]
 
   make-usb-root-image.sh KERNEL OUT APFS_ROOT_IMG ROOT_UUID TRUSTCACHE [LOADER_DIR]
@@ -43,6 +44,7 @@ ROOT_IMAGE=
 SYSTEMOS_IMAGE=
 DATA_IMAGE=
 GPU_ADDON=
+WCN3990_FIRMWARE_DIR=
 ROOT_UUID=
 
 if [ "$#" -gt 0 ] && [[ "$1" != -* ]]; then
@@ -68,6 +70,7 @@ else
       --systemos-image) [ "$#" -ge 2 ] || usage; SYSTEMOS_IMAGE=$2; shift 2 ;;
       --data-image) [ "$#" -ge 2 ] || usage; DATA_IMAGE=$2; shift 2 ;;
       --gpu-addon) [ "$#" -ge 2 ] || usage; GPU_ADDON=$2; shift 2 ;;
+      --wcn3990-firmware-dir) [ "$#" -ge 2 ] || usage; WCN3990_FIRMWARE_DIR=$2; shift 2 ;;
       --root-uuid) [ "$#" -ge 2 ] || usage; ROOT_UUID=$2; shift 2 ;;
       -h|--help) usage 0 ;;
       *) die "unknown argument: $1" ;;
@@ -89,6 +92,14 @@ fi
 for input in "$KERNEL" "$TRUSTCACHE" "$ROOT_IMAGE" "$SYSTEMOS_IMAGE" "$DATA_IMAGE" "$GPU_ADDON"; do
   [ -z "$input" ] || [ -f "$input" ] || die "input not found: $input"
 done
+if [ -n "$WCN3990_FIRMWARE_DIR" ]; then
+  [ -d "$WCN3990_FIRMWARE_DIR" ] ||
+    die "WCN3990 firmware directory not found: $WCN3990_FIRMWARE_DIR"
+  for name in qcdsp1v2850.mbn qcdsp2850.mbn; do
+    [ -f "$WCN3990_FIRMWARE_DIR/$name" ] ||
+      die "missing user-supplied WCN3990 firmware: $WCN3990_FIRMWARE_DIR/$name"
+  done
+fi
 [ -f "$LOADER_DIR/EFI/BOOT/BOOTAA64.EFI" ] ||
   die "missing loader: $LOADER_DIR/EFI/BOOT/BOOTAA64.EFI"
 [ -f "$LOADER_DIR/EFI/UniXNU/Drivers/DarwinBoot.efi" ] ||
@@ -132,6 +143,8 @@ esp_args=(
 )
 [ -z "$ROOT_UUID" ] || esp_args+=(--root-uuid "$ROOT_UUID")
 [ -z "$GPU_ADDON" ] || esp_args+=(--gpu-addon "$GPU_ADDON")
+[ -z "$WCN3990_FIRMWARE_DIR" ] ||
+  esp_args+=(--wcn3990-firmware-dir "$WCN3990_FIRMWARE_DIR")
 [ -z "$DATA_IMAGE" ] || esp_args+=(--physical-data)
 "$PYTHON" "$DEVICE_ROOT/scripts/make-planck-esp.py" "${esp_args[@]}"
 

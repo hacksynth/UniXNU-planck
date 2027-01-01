@@ -30,6 +30,7 @@ archives = [
   "build-software-aes-bindings.py",
   "build-libpthread-kernel.py",
   "build-planck-shim.py",
+  "build-planck-wifi.py",
   "build-planck-display.py",
   "build-planck-adreno630.py",
 ]
